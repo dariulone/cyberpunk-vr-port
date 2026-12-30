@@ -2855,9 +2855,7 @@ fn handoff_flying_copy(s: &mut State, pl: &Handle, draw_key: u64) {
             c.shown = None;
             show(c, !scene);
             if let Some((p, q)) = pose {
-                let pv = v4(p, 1.0);
-                let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
-                let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
+                super::gun_flight::place(&c.entity, p, q);
             }
             log!("[Holster] handed off flying weapon copy ({}) for immediate sidearm draw\n", c.look);
             Some(c.entity.clone())
@@ -2910,9 +2908,7 @@ pub(super) fn handoff_copy_for(lk: u64, p: V3, q: Q) -> Option<Handle> {
     c.mode = Some(Mode::Flight);
     c.shown = None;
     show(c, !scene);
-    let pv = v4(p, 1.0);
-    let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
-    let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
+    super::gun_flight::place(&c.entity, p, q);
     Some(c.entity.clone())
 }
 /// Where the holster of the gun `item` takes it in, in the world: its mouth (the seat drawn out along the pull axis)

@@ -3,8 +3,8 @@
 //! No game call in here: `katana.rs` reads the poses, this decides, `sword_pair.rs` moves the arms.
 
 use super::balance::{
-    apart, grip_center, grip_frame, grip_gap, grip_point, grip_section, grip_settle, grip_slide, grip_support, qinv, qnlerp,
-    reference_slot, BladeHold, PalmFrame, Pose, SWORD_GRIP,
+    apart, grip_center, grip_frame, grip_gap, grip_mirror, grip_point, grip_section, grip_settle, grip_slide, grip_support,
+    qinv, qnlerp, reference_slot, BladeHold, PalmFrame, Pose, SurfaceDesc, KNIFE_GRIP, SWORD_GRIP,
 };
 use super::{dot3, len3, qmul, qrot, sub3, v3_add};
 use cvr_rig::vrik::sword_pair::PairState;
@@ -455,13 +455,45 @@ pub fn pickup(side: usize, raw: Pose, frame: PalmFrame, fit: Fit<'_>) -> Option<
     fit(side, &h).filter(|h| h.surface.is_some())
 }
 
-/// The game keeps the sword in the hand that drew it. `carry` is the hand that really has it, -1 when it is the same.
-pub fn armed_left(native_left: bool, carry: i32) -> bool {
+pub use cvr_rig::vrik::cyberware_natives::armed_left;
+
+/// The hand that has the weapon, for what the hands may touch and take. `slot` is where the game keeps it all the while.
+pub fn holder(loose: bool, carry: i32, slot: Option<i32>) -> Option<i32> {
     match carry {
-        0 => true,
-        1 => false,
-        _ => native_left,
+        _ if loose => None,
+        0 | 1 => Some(carry),
+        _ => slot,
     }
+}
+
+/// Whether an armed throw keeps the trigger from turning the knife. Not in the hand that aims for the game: its trigger
+/// is both, a click turns the knife and a hold aims.
+pub fn aim_keeps_trigger(aiming: bool, side: usize, native: usize) -> bool {
+    aiming && side == native
+}
+
+/// `katana_drop.lua::choose`: a knife is held by the hand that takes it, the way round it takes it. The short handle
+/// has one place for each. `seat`: the knife seen from the wrist the game armed, as the game holds it.
+pub fn pickup_knife(side: usize, armed: usize, raw: Pose, seat: Pose) -> Option<BladeHold> {
+    let f = grip_frame(seat, &KNIFE_GRIP)?;
+    let f = if side == armed { f } else { grip_mirror(f) };
+    let mut h = grip_settle(f, raw, &KNIFE_GRIP, true, false)?;
+    h.t = if h.reversed { KNIFE_GRIP.back } else { KNIFE_GRIP.palm };
+    h.pose.p = sub3(f.c, qrot(h.pose.q, grip_point(&KNIFE_GRIP, h.t)));
+    Some(if side == armed { h } else { knife_in_hand(side, h) })
+}
+
+/// A knife held by the hand the game did not arm: it goes with that hand's slot, and the fingers close on its handle.
+pub fn knife_in_hand(side: usize, mut h: BladeHold) -> BladeHold {
+    let at = h.pose.join(grip_section(&h, &KNIFE_GRIP));
+    h.follow_slot = true;
+    h.surface = (0.025..=0.16).contains(&len3(at.p)).then(|| SurfaceDesc {
+        pose: reference_slot(side).within(at),
+        side,
+        code: 2,
+        half: [0.014, 0.014, 0.085],
+    });
+    h
 }
 
 #[cfg(test)]
@@ -524,6 +556,23 @@ mod tests {
                 fit: &fit,
             })
         }
+    }
+
+    #[test]
+    fn the_hand_that_has_the_blade_is_the_one_that_holds() {
+        assert_eq!(holder(false, -1, Some(1)), Some(1), "as the game says");
+        assert_eq!(holder(false, 0, Some(1)), Some(0), "passed to the left hand");
+        assert_eq!(holder(false, 1, Some(0)), Some(1), "a left-handed player's, passed to the right");
+        assert_eq!(holder(true, -1, Some(1)), None, "on the ground, or in a wall: both hands are free");
+        assert_eq!(holder(false, -1, None), None);
+    }
+
+    #[test]
+    fn a_click_turns_the_knife_in_either_hand() {
+        assert!(aim_keeps_trigger(true, 1, 1), "the other trigger aims: this one throws");
+        assert!(!aim_keeps_trigger(false, 1, 1));
+        // The game aims with the trigger of this very hand: a click is a click.
+        assert!(!aim_keeps_trigger(true, 0, 1) && !aim_keeps_trigger(true, 1, 0));
     }
 
     #[test]
@@ -746,5 +795,43 @@ mod tests {
         assert!(!armed_left(false, -1) && armed_left(true, -1));
         assert!(armed_left(false, 0), "right-handed, sword passed to the left hand");
         assert!(!armed_left(true, 1), "left-handed, sword passed to the right hand");
+    }
+
+    /// The knife as the wrist of `side` sees it, `off` metres from the middle of its palm and `turn` rad out of line.
+    fn knife_seen(side: usize, back: bool, off: f32, turn: f32) -> (Pose, PalmFrame) {
+        let f = grip_frame(reference_slot(1), &KNIFE_GRIP).expect("palm");
+        let f = if side == 1 { f } else { grip_mirror(f) };
+        let up = if side == 1 { reference_slot(1).q } else { qmul(reference_slot(1).q, [1.0, 0.0, 0.0, 0.0]) };
+        let q = if back { qmul(up, [1.0, 0.0, 0.0, 0.0]) } else { up };
+        let q = qmul(q, [(turn * 0.5).sin(), 0.0, 0.0, (turn * 0.5).cos()]);
+        let c = v3_add(f.c, [off, 0.0, 0.0]);
+        (Pose { p: sub3(c, qrot(q, grip_point(&KNIFE_GRIP, -0.02))), q }, f)
+    }
+
+    #[test]
+    fn a_knife_stays_in_the_hand_that_takes_it() {
+        for armed in [1usize, 0] {
+            let other = 1 - armed;
+            for back in [false, true] {
+                let (raw, f) = knife_seen(other, back, 0.03, 0.2);
+                let h = pickup_knife(other, armed, raw, reference_slot(armed)).expect("the other hand takes it");
+                let on = h.surface.expect("its fingers close");
+                assert!(h.follow_slot && on.side == other && on.code == 2);
+                assert_eq!(h.reversed, back);
+                let at = v3_add(h.pose.p, qrot(h.pose.q, grip_point(&KNIFE_GRIP, h.t)));
+                assert!(len3(sub3(at, f.c)) < 1e-4, "the handle is in the palm");
+                assert!(dot3(qrot(h.pose.q, [0.0, 0.0, 1.0]), f.a).abs() > 0.9999, "along the fist");
+            }
+        }
+    }
+
+    #[test]
+    fn the_armed_hand_takes_a_knife_back_where_the_game_holds_it() {
+        let (raw, _) = knife_seen(1, false, 0.02, -0.15);
+        let h = pickup_knife(1, 1, raw, reference_slot(1)).expect("hold");
+        assert!(!h.follow_slot && !h.reversed && h.surface.is_none());
+        let (raw, _) = knife_seen(1, true, 0.02, -0.15);
+        let h = pickup_knife(1, 1, raw, reference_slot(1)).expect("hold");
+        assert!(!h.follow_slot && h.reversed, "the way round the hand found it");
     }
 }

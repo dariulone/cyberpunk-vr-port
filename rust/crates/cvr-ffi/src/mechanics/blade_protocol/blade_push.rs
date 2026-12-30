@@ -8,7 +8,7 @@
 //!   damped spring (`6 Hz`, damping `0.09`).
 //! - 5-capsule hand collider built directly from live VRIK skeleton bones (`BONES`) with palm-sphere fallback (`r = 0.045 m`).
 
-use super::balance::{qinv, qnorm, DropShape, Pose};
+use super::balance::{arc_quat, qinv, qnorm, DropShape, Pose};
 use super::{closest_segments_st, cross3, dot3, len3, play_haptic, qmul, qrot, sub3, v3_add, v3_mul};
 use cvr_rig::vrik::cyberware_natives::HandWorldSnapshot;
 use std::f32::consts::TAU;
@@ -62,13 +62,6 @@ fn unit3(v: [f32; 3]) -> Option<[f32; 3]> {
 #[inline]
 fn angle_between(a: [f32; 3], b: [f32; 3]) -> f32 {
     len3(cross3(a, b)).atan2(dot3(a, b))
-}
-
-/// Shortest-arc quaternion rotating unit vector `a` to unit vector `b` (`blade_push.lua:55-60`).
-fn arc_quat(a: [f32; 3], b: [f32; 3]) -> [f32; 4] {
-    let c = cross3(a, b);
-    let q = [c[0], c[1], c[2], 1.0 + dot3(a, b)];
-    qnorm(q).unwrap_or([0.0, 0.0, 0.0, 1.0])
 }
 
 /// Clamp unit vector `b` to at most `most` radians from unit vector `a` (`blade_push.lua:62-67`).
@@ -177,7 +170,8 @@ impl PushState {
 
     /// Reconstruct blade local pose `(lp, lq)` from current `(dir, deeper)` (`blade_push.lua:103-106`).
     pub fn local_pose(&self) -> Pose {
-        let q = arc_quat(self.out, self.dir);
+        // The cones keep the two well under a half turn.
+        let q = arc_quat(self.out, self.dir, self.out);
         let p = v3_add(
             v3_add(self.entry, qrot(q, sub3(self.lp, self.entry))),
             v3_mul(self.dir, -self.deeper),
@@ -574,7 +568,32 @@ mod tests {
                 tilt = e.tilt;
             }
         }
-        assert!(tilt > 0.05 && tilt <= CONE_SHALLOW + 1e-4, "tilt={tilt}");
+        // The handle gives way until the palm no longer presses it: 3.1 cm, 72 cm from the wound.
+        assert!((tilt - 0.0429).abs() < 0.002, "tilt={tilt}");
+    }
+
+    #[test]
+    fn a_pushed_blade_turns_about_the_place_where_it_goes_in() {
+        for (shape, cone) in [(KNIFE_DROP_SHAPE, WALL_CONE), (KATANA_DROP_SHAPE, WALL_CONE), (KATANA_DROP_SHAPE, CONE_SHALLOW)] {
+            let depth = 0.03;
+            let mut p = PushState::begin([0.0; 3], Q_ID, [0.0, 0.0, -1.0], &shape, depth).unwrap();
+            let mid_z = 0.5 * (shape.pommel[2] + shape.handle[1][2]);
+            let hand = |x: f32| {
+                let at = [x, 0.0, mid_z];
+                vec![PushHandInput { side: 1, grip: 0.0, parts: vec![HandCapsule { a: at, b: at, r: PALM_RADIUS }] }]
+            };
+            let mut pose = Pose { p: [0.0; 3], q: Q_ID };
+            for x in [-0.5, -0.03, -0.03, -0.03, -0.03, -0.03, -0.03] {
+                if let Some(e) = step_push(&mut p, &shape, [0.0; 3], Q_ID, &hand(x), 0.016, cone, true, |_, _| 0.0) {
+                    pose = e.pose;
+                }
+            }
+            let at = |v: [f32; 3]| v3_add(pose.p, qrot(pose.q, v));
+            let hole = v3_add(shape.tip, [0.0, 0.0, -depth]);
+            assert!(len3(sub3(at(hole), hole)) < 1e-4, "it slid out of its hole: {:?}", at(hole));
+            let gone = sub3(at(shape.pommel), shape.pommel);
+            assert!(gone[0] > 0.01 && gone[0] <= 1.2 * cone.sin() * (hole[2] - shape.pommel[2]), "the handle goes with the hand: {gone:?}");
+        }
     }
 
     #[test]

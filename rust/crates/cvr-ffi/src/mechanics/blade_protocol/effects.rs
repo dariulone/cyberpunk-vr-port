@@ -12,6 +12,7 @@
 //! - Post-mortem Corpse Dismemberment (real CP2077 `LegLeft`/`LegRight`/`LeftForeArm`/`RightForeArm` slots,
 //!   axial-thrust rejection, per-corpse severed bitmask, retry queue).
 
+use super::blade_film::BladeFilm;
 use super::corpse_cut::{self, find_limb_cut, find_touch, is_slash, swing_velocity, LimbCut, Pose, SeveredLimbs, Skeleton};
 use super::{
     closest_segments, cross3, dot3, len3, norm3, play_haptic, play_haptic_pattern, play_sound,
@@ -703,6 +704,8 @@ struct HandThermalBlood {
 /// (`pco_vr\katana\surface.ent`), matching `katana.lua:449-672`.
 struct BladeSurfaceOverlay {
     owner_eid: u64,
+    owner: WeakHandle,
+    film: BladeFilm,
     spawn_id: Option<u64>,
     entity: WeakHandle,
     created_at: f64,
@@ -719,6 +722,8 @@ impl Default for BladeSurfaceOverlay {
     fn default() -> Self {
         Self {
             owner_eid: 0,
+            owner: WeakHandle::null(),
+            film: BladeFilm::default(),
             spawn_id: None,
             entity: WeakHandle::null(),
             created_at: 0.0,
@@ -735,6 +740,17 @@ impl Default for BladeSurfaceOverlay {
 
 impl BladeSurfaceOverlay {
     fn drop_entity(&mut self) {
+        let ent = self.entity.lock();
+        if !ent.is_null() {
+            // The engine may delete it later: nothing of it shows until then.
+            let vis = crate::mechanics::lobby_spawn::find_comp(&ent, "pco_mantis_visual");
+            if let Some(f) = rt::field(&vis, "chunkMask") {
+                unsafe { *(f.ptr as *mut u64) = 0 };
+                let _ = crate::engine_objects::component_refresh_appearance(&vis);
+            }
+            self.film.detach(&ent);
+        }
+        self.film = BladeFilm::default();
         if let Some(id) = self.spawn_id.take() {
             crate::mechanics::lobby_spawn::delete(Some(id));
         }
@@ -747,6 +763,32 @@ impl BladeSurfaceOverlay {
     fn reset(&mut self) {
         self.drop_entity();
         *self = Self::default();
+    }
+
+    /// The film stays on its blade, in a hand or not.
+    fn follow(&mut self, now: f64) {
+        if self.spawn_id.is_none() {
+            return;
+        }
+        let mut ent = self.entity.lock();
+        if ent.is_null() {
+            ent = crate::mechanics::lobby_spawn::find_entity(self.spawn_id);
+            if ent.is_null() {
+                if (now - self.created_at) > 0.65 {
+                    self.drop_entity();
+                    self.next_finish = now + 0.55;
+                }
+                return;
+            }
+            self.entity = WeakHandle::from_handle(&ent);
+        }
+        let weapon = self.owner.lock();
+        if weapon.is_null() {
+            self.drop_entity();
+            return;
+        }
+        let reach = if self.asset.contains("knife") { 0.23 } else { 0.90 };
+        self.film.follow(&ent, &weapon, reach, now);
     }
 }
 
@@ -1013,8 +1055,8 @@ impl EffectsState {
         let m_l = !self.cached_mantis_edges[0].lock().is_null();
         let m_r = !self.cached_mantis_edges[1].lock().is_null();
         format!(
-            "baked_katana={baked_ok} mantis_edges=({m_l},{m_r}) dyn_overlay(asset='{}',live={ent_ok},ready={},mask={:#x},fallback={})",
-            ov.asset, ov.finish_ready, ov.applied_mask, ov.use_fallback
+            "baked_katana={baked_ok} mantis_edges=({m_l},{m_r}) dyn_overlay(asset='{}',live={ent_ok},ready={},mask={:#x},fallback={},on={:?},gap_mm={:.1})",
+            ov.asset, ov.finish_ready, ov.applied_mask, ov.use_fallback, ov.film.carrier, ov.film.gap * 1000.0
         )
     }
 
@@ -1194,6 +1236,7 @@ impl EffectsState {
         now: f64,
     ) {
         self.sync_weapon_persistence(weapon, now);
+        self.katana_surface.follow(now);
         self.age_sparks(dt);
         self.tick_blood_decal_ttl(dt);
         self.tick_falling_drops(dt);
@@ -2886,6 +2929,7 @@ impl EffectsState {
             if self.katana_surface.owner_eid != wid {
                 self.katana_surface.reset();
                 self.katana_surface.owner_eid = wid;
+                self.katana_surface.owner = WeakHandle::from_handle(weapon);
                 self.cached_katana_eid = 0;
                 self.cached_katana_overlay = WeakHandle::null();
                 self.tb[side].last_stage_applied = -1;
@@ -2893,7 +2937,7 @@ impl EffectsState {
                 self.tb[side].last_faces_applied = 255;
             }
 
-            // Keep spawned independent surface overlay (knives & fallback katanas) locked to weapon world pose every frame.
+            // The independent overlay (knives & fallback katanas) is on the weapon: `BladeSurfaceOverlay::follow`.
             if self.katana_surface.spawn_id.is_some() {
                 if mask == 0 {
                     self.katana_surface.drop_entity();
@@ -2903,28 +2947,9 @@ impl EffectsState {
                     self.tb[side].last_faces_applied = faces;
                     return;
                 }
-                let mut ent = self.katana_surface.entity.lock();
+                let ent = self.katana_surface.entity.lock();
                 if ent.is_null() {
-                    ent = crate::mechanics::lobby_spawn::find_entity(self.katana_surface.spawn_id);
-                    if !ent.is_null() {
-                        self.katana_surface.entity = WeakHandle::from_handle(&ent);
-                    } else if (now - self.katana_surface.created_at) > 0.65 {
-                        self.katana_surface.drop_entity();
-                        self.katana_surface.next_finish = now + 0.55;
-                        return;
-                    } else {
-                        return;
-                    }
-                }
-                if let (Ok(wp), Ok(wq)) = (
-                    crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldPosition", &[]),
-                    crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldOrientation", &[]),
-                ) {
-                    let _ = crate::mechanics::lobby_spawn::set_world(
-                        &ent,
-                        [f64::from(wp[0]), f64::from(wp[1]), f64::from(wp[2])],
-                        [f64::from(wq[0]), f64::from(wq[1]), f64::from(wq[2]), f64::from(wq[3])],
-                    );
+                    return;
                 }
                 if self.katana_surface.applied_mask != mask && now >= self.katana_surface.next_finish {
                     let vis = rt::obj(&ent, "FindComponentByName", &[A::Name(CName::hashed("pco_mantis_visual").0)]);
@@ -3245,7 +3270,7 @@ impl EffectsState {
         rt::static_call(
             "DismembermentComponent",
             "RequestDismemberment",
-            &[A::H(npc), A::N(part_enum), A::N(wound_clean), A::P(hp4.as_ptr().cast()), A::B(true)],
+            &[A::H(npc), A::N(part_enum), A::N(wound_clean), A::P(hp4.as_ptr().cast()), A::B(super::corpse_cut::critical(cut.part))],
         );
         // Blood spray FX at sever point (`impale.lua:314`).
         let spray_fx = if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_flick.effect") {
@@ -3296,7 +3321,13 @@ impl EffectsState {
                 rt::static_call(
                     "DismembermentComponent",
                     "RequestDismemberment",
-                    &[A::H(&npc), A::N(self.corpse_retries[i].part_enum), A::N(clean), A::P(hp4.as_ptr().cast()), A::B(true)],
+                    &[
+                        A::H(&npc),
+                        A::N(self.corpse_retries[i].part_enum),
+                        A::N(clean),
+                        A::P(hp4.as_ptr().cast()),
+                        A::B(super::corpse_cut::critical(self.corpse_retries[i].part)),
+                    ],
                 );
                 i += 1;
             } else {

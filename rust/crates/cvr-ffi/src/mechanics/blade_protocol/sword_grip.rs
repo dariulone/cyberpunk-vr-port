@@ -4,17 +4,18 @@
 
 use super::balance::{
     apart, fit_surface_hold, grip_guard, handle_gap, home_hilt_pose, live_finger_slot, live_hilt_limit, reference_slot,
-    world_pose_in_wrist, BladeHold, PalmFrame, Pose, SurfaceDesc, KATANA_DROP_SHAPE, Q_ID, SWORD_GRIP,
+    world_pose_in_wrist, BladeHold, PalmFrame, Pose, SurfaceDesc, KATANA_DROP_SHAPE, KNIFE_GRIP, Q_ID, SWORD_GRIP,
 };
 use super::katana::{raw_controller_world, read_local_pose, read_world_pose, write_local_pose};
-use super::sword_hold::{choose_slide, palm_frame, pickup, LinkInput, PairLink, SecondInput, SwordHold};
+use super::sword_hold::{
+    choose_slide, knife_in_hand, palm_frame, pickup, pickup_knife, LinkInput, PairLink, SecondInput, SwordHold,
+};
 use super::{len3, play_haptic};
 use crate::mechanics::belt;
 use crate::script_call::Value;
 use cvr_rig::vrik::grasp::{cvr_grasp_blend, cvr_grasp_clear, cvr_grasp_pin, cvr_grasp_set, grasp_holding};
-use cvr_rig::vrik::{shared_globals, sword_pair, two_hand};
+use cvr_rig::vrik::{cyberware_natives, shared_globals, sword_pair, two_hand};
 use red4ext_abi::handle::Handle;
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 const GRIP_OFF: f32 = 0.40;
 /// The free palm this close to the handle is reaching for it, not for a holster.
@@ -23,15 +24,13 @@ const ROOT_SLACK: f32 = 0.015;
 const ROOT_TURN: f32 = 4.0;
 const DETACHED: f32 = 1.5;
 
-/// Hand that carries the sword when it is not the one the game armed, else -1.
-static CARRY: AtomicI32 = AtomicI32::new(-1);
-
+/// Hand that carries the blade when it is not the one the game armed, else -1.
 pub fn carry() -> i32 {
-    CARRY.load(Relaxed)
+    cyberware_natives::blade_hand()
 }
 
 pub fn set_carry(side: usize, native: usize) {
-    CARRY.store(if side == native { -1 } else { side as i32 }, Relaxed);
+    cyberware_natives::set_blade_hand(if side == native { -1 } else { side as i32 });
 }
 
 fn fit(side: usize, h: &BladeHold) -> Option<BladeHold> {
@@ -51,6 +50,11 @@ pub fn seat(side: usize, h: &BladeHold) -> Pose {
 /// The hold of a hand that closes on a loose sword, `None` when that hand cannot be measured.
 pub fn take_loose(side: usize, sword: Pose) -> Option<BladeHold> {
     pickup(side, world_pose_in_wrist(side, sword.p, sword.q)?, frame_of(side)?, &fit)
+}
+
+/// The same for a knife the game keeps in the hand `armed`, at `home` in its slot.
+pub fn take_knife(side: usize, armed: usize, home: Pose, knife: Pose) -> Option<BladeHold> {
+    pickup_knife(side, armed, world_pose_in_wrist(side, knife.p, knife.q)?, slot_of(armed).join(home))
 }
 
 fn frame_of(side: usize) -> Option<PalmFrame> {
@@ -141,7 +145,7 @@ impl SwordGrip {
             self.open(side);
         }
         *self = Self::default();
-        CARRY.store(-1, Relaxed);
+        cyberware_natives::set_blade_hand(-1);
     }
 
     fn unlink(&mut self) {
@@ -222,6 +226,32 @@ impl SwordGrip {
         out
     }
 
+    /// A knife in the hand the game did not arm: its handle is too short for a second one. `turning`: `katana.rs`
+    /// moves it in the hand and has the fingers.
+    pub fn tick_knife(&mut self, f: &GripFrame<'_>, turning: bool) -> GripOut {
+        sword_pair::set_two_hand_suppress(true);
+        self.rest_native(f);
+        if turning {
+            self.fingers[f.side] = None;
+        } else if let Some(h) = self.hold.held {
+            self.keep(f.weapon, f.side);
+            self.close(f.side, &h, false, f);
+        }
+        let mut out = GripOut::default();
+        out.claims[f.side] = true;
+        out
+    }
+
+    /// That knife was turned round in the hand, and is now at `local` in its slot.
+    pub fn knife_turned(&mut self, side: usize, local: Pose) {
+        if let Some(h) = self.hold.held.as_mut().filter(|h| h.follow_slot) {
+            h.reversed = !h.reversed;
+            h.t = if h.reversed { KNIFE_GRIP.back } else { KNIFE_GRIP.palm };
+            h.pose = slot_of(side).join(local);
+            *h = knife_in_hand(side, *h);
+        }
+    }
+
     /// `katana_drop.lua::seatHeld`: a drawn sword goes from the game's slot to the palm.
     fn fit_drawn(&mut self, weapon: &Handle, side: usize, now: f64) {
         let Some(lp) = read_local_pose(weapon).filter(|lp| len3(lp.p) <= DETACHED) else { return };
@@ -300,6 +330,10 @@ impl SwordGrip {
         out.lost = link.lost;
         if link.touched {
             play_haptic(1 << free, 0.22, 22.0);
+            if let Some(o) = self.hold.other {
+                let on = if o.blade { "blade" } else { "handle" };
+                cvr_host::log!("[blade_protocol] second hand on the {on}: hand {free}, {:.0} cm from the guard\n", o.t * 100.0);
+            }
         }
         if link.lost {
             self.hold.retry_support(f.now);
@@ -308,6 +342,15 @@ impl SwordGrip {
         if was && !self.paired || link.lost {
             sword_pair::clear_support();
             self.slide = None;
+            if f.grips[free] >= GRIP_OFF {
+                let why = match status {
+                    Some(s) => format!("{s:?}"),
+                    None if f.occupied => "busy".into(),
+                    None if palm.is_none() => "not tracked".into(),
+                    None => "far".into(),
+                };
+                cvr_host::log!("[blade_protocol] second hand off the sword, still closed: hand {free}, {why}\n");
+            }
         }
         out.receiver = link.receiver && !f.locked;
         match self.hold.other.filter(|_| link.close_fingers) {
@@ -363,8 +406,8 @@ impl SwordGrip {
             return;
         }
         // On the handle the game's own fingers are right for the armed hand, and the calibrated hilt for the left one.
-        let authored = !h.blade && (side == f.native || self.lend_hilt(side));
-        if h.blade || side == f.native {
+        let authored = !h.blade && !h.follow_slot && (side == f.native || self.lend_hilt(side));
+        if h.blade || h.follow_slot || side == f.native {
             self.return_hilt(side);
         }
         let blend = if authored { 0.0 } else if h.blade { 0.94 } else { 0.98 };

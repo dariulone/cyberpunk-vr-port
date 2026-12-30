@@ -581,6 +581,11 @@ impl State {
         if super::gun_flight::active_is_loose(&last_w) {
             return super::gun_flight::held_by().map(|s| s as i32);
         }
+        // the same goes for a blade: on the ground or in a wall nobody holds it, and it can pass to the other hand
+        let (loose, carry) = (super::blade_protocol::katana::is_real_weapon_loose(), super::blade_protocol::sword_grip::carry());
+        if loose || carry >= 0 {
+            return super::blade_protocol::sword_hold::holder(loose, carry, None);
+        }
         if let Some(s) = self.holder_from_slot() {
             self.holder_side = Some(s);
             self.holder_ent = self.slot_ent;

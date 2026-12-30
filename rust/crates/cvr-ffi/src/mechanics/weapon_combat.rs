@@ -214,6 +214,24 @@ struct Ordinary {
     peak: f64,
     live_until: f64,
     repeat_age: f64,
+    left: bool,
+}
+
+/// How long the first motion of a hand that just took the blade is still the taking of it.
+const TAKEN_MUTE: f64 = 0.10;
+impl Ordinary {
+    /// The stroke is measured on the hand that has the blade. Out of any hand, or in another one, nothing before now
+    /// is a stroke: true when there is nothing to measure on this frame.
+    fn follow(&mut self, sample: &OSample, out_of_hand: bool, left: bool) -> bool {
+        if !out_of_hand && self.left == left {
+            return false;
+        }
+        self.left = left;
+        (self.sample, self.geometry, self.history) = (sample.clone(), sample.clone(), vec![sample.clone()]);
+        (self.episode, self.began_on_hit, self.quiet, self.direction, self.repeat_age) = (false, false, None, None, 0.0);
+        self.mute = self.mute.max(sample.time + TAKEN_MUTE);
+        true
+    }
 }
 
 /// physical_throw.lua's state.
@@ -725,6 +743,11 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
         }
     }
     let tracking = Some(input[2]);
+    sample.time = s.ordinary_clock;
+    let (loose, left) = (super::blade_protocol::katana::is_real_weapon_loose(), super::weapon_in_left_hand());
+    if s.ordinary.as_mut().is_some_and(|o| o.follow(&sample, loose, left)) {
+        return Ok(tracking);
+    }
     let mut previous = s.ordinary.as_ref().map(|o| o.sample.clone());
     let leap_move = super::melee::is_leap_movement(player);
     let repeated = previous.as_ref().is_some_and(|p| p.epoch == sample.epoch);
@@ -787,6 +810,7 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
             peak: 0.0,
             live_until: -1.0,
             repeat_age: 0.0,
+            left: super::weapon_in_left_hand(),
         });
         return Ok(tracking);
     };
@@ -1252,6 +1276,78 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             log!("[CyberpunkVRPort_Weapon] cyberware combat: {e} (from Rust)\n");
             s.errors.push(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod blade_hand_tests {
+    use super::*;
+
+    fn at(time: f64, x: f32) -> OSample {
+        OSample {
+            id: (time * 1000.0) as u64,
+            control: [x, 0.0, 0.0, 1.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            position: [x, 0.0, 0.0, 1.0],
+            tip: [x, 0.9, 0.0, 1.0],
+            origin: [0.0; 3],
+            relative_grip: [f64::from(x), 0.0, 0.0],
+            relative_tip: [f64::from(x), 0.9, 0.0],
+            stamp: (time * 1000.0) as f32,
+            epoch: (time * 1000.0) as f32,
+            line: None,
+            time,
+        }
+    }
+    /// A stroke is under way in the right hand.
+    fn swinging() -> Ordinary {
+        Ordinary {
+            sample: at(5.02, 0.2),
+            geometry: at(5.02, 0.2),
+            history: vec![at(5.00, 0.0), at(5.02, 0.2)],
+            mute: 1.0,
+            armed: true,
+            sound_armed: true,
+            last_begin: -10.0,
+            last_sound: -10.0,
+            quiet: None,
+            direction: Some([1.0, 0.0, 0.0]),
+            strong: false,
+            episode: true,
+            began_on_hit: true,
+            peak: 5.0,
+            live_until: 5.08,
+            repeat_age: 0.0,
+            left: false,
+        }
+    }
+
+    #[test]
+    fn the_hand_that_keeps_the_blade_goes_on_with_its_stroke() {
+        let mut o = swinging();
+        assert!(!o.follow(&at(5.03, 0.3), false, false));
+        assert!(o.episode && o.history.len() == 2 && o.mute == 1.0);
+    }
+
+    #[test]
+    fn a_blade_on_the_ground_makes_no_stroke_and_no_sound() {
+        let mut o = swinging();
+        for (i, x) in [0.4f32, 0.9, 1.4].into_iter().enumerate() {
+            let now = 5.03 + i as f64 * 0.011;
+            assert!(o.follow(&at(now, x), true, false), "the hand alone swings nothing");
+            assert!(!o.episode && o.history.len() == 1 && o.history[0].control[0] == x);
+            assert!(o.sample.control[0] == x && o.geometry.control[0] == x, "measured from where the hand is now");
+        }
+        assert!(o.mute > 5.05, "closing the hand on it is no stroke either");
+        assert!(!o.follow(&at(5.06, 1.5), false, false), "back in the hand it is one again");
+    }
+
+    #[test]
+    fn a_blade_passed_to_the_other_hand_starts_a_new_measure_there() {
+        let mut o = swinging();
+        assert!(o.follow(&at(5.03, -0.6), false, true), "the hands are far apart: that is not a stroke");
+        assert!(!o.episode && o.history.len() == 1);
+        assert!(!o.follow(&at(5.04, -0.5), false, true));
     }
 }
 

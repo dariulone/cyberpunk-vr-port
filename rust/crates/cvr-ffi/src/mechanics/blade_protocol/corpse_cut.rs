@@ -25,6 +25,12 @@ pub struct LimbCut {
     pub at: V3,
 }
 
+/// Whether `RequestDismemberment` may take the critical wound of this limb. An arm has one, `Explode_Left_Arm` or
+/// `Explode_Right_Arm`, and it leaves no piece: the arm would vanish. The legs and the head have none.
+pub fn critical(part: usize) -> bool {
+    part > 1
+}
+
 /// A limb: the bones its capsule runs between (indices of `BONES`), its radius, the share of the first bone left to
 /// the trunk (neck, hip), and how far past the last joint it goes (skull, fingers, toes), in metres.
 struct Limb {
@@ -266,6 +272,13 @@ mod tests {
         let blade = across(-0.12, 1.2, -0.675, 0.1);
         let only_left = 1 << 3;
         assert_eq!(find_limb_cut(&lying(), Some(blade), blade, only_left), None);
+    }
+
+    #[test]
+    fn a_cut_arm_is_not_blown_up() {
+        for l in &LIMBS {
+            assert_eq!(critical(l.part), !l.name.ends_with("_ARM"), "{}", l.name);
+        }
     }
 
     #[test]

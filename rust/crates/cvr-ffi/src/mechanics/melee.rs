@@ -96,7 +96,7 @@ fn native<T: crate::script_call::Ret>(name: &str, values: &[Value]) -> Option<T>
     super::belt::native::<T>(name, values)
 }
 pub(super) fn real_time() -> f64 {
-    f64::from(cvr_rig::vrik::cyberware_natives::melee_real_time())
+    cvr_rig::vrik::cyberware_natives::melee_real_seconds()
 }
 /// EngineTime.ToFloat(GameInstance.GetSimTime()).
 pub(super) fn sim_time() -> f64 {

@@ -18,6 +18,7 @@ use core::ffi::c_void;
 use cvr_body::cmath::{cos, sin};
 use red4ext_abi::dynarray::DynArray;
 use red4ext_abi::stack::StackFrame;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 extern "C" {
@@ -51,6 +52,26 @@ fn head_aim() -> bool {
 pub fn weapon_in_left_hand() -> bool {
     // SAFETY: as head_aim.
     unsafe { cvr_anim_weapon_in_left_hand() }
+}
+/// The hand a blade went to when it is not the one the game armed (0 left, 1 right), else -1.
+static BLADE_HAND: AtomicI32 = AtomicI32::new(-1);
+pub fn blade_hand() -> i32 {
+    BLADE_HAND.load(Relaxed)
+}
+pub fn set_blade_hand(side: i32) {
+    BLADE_HAND.store(side, Relaxed);
+}
+/// The game keeps a blade in the hand that drew it. `carry` is the hand that really has it, -1 when it is the same.
+pub fn armed_left(native_left: bool, carry: i32) -> bool {
+    match carry {
+        0 => true,
+        1 => false,
+        _ => native_left,
+    }
+}
+/// The hand whose motion is the weapon's.
+fn weapon_moved_by_left() -> bool {
+    armed_left(weapon_in_left_hand(), blade_hand())
 }
 fn bind() -> i32 {
     // SAFETY: a plain read of the C++ half's binding mode.
@@ -127,7 +148,7 @@ fn read_melee_tracking(weapon_last: bool) -> (f32, f32, bool, [Vector4; 4]) {
         );
         rotations[side] = v4(q[0], q[1], q[2], q[3]);
     }
-    let first = if weapon_last && weapon_in_left_hand() { 1 } else { 0 };
+    let first = if weapon_last && weapon_moved_by_left() { 1 } else { 0 };
     (
         ((stamp / 1000) & 0xffffff) as f32,
         (sequence & 0xffffff) as f32,
@@ -276,7 +297,7 @@ pub unsafe extern "C" fn VRMeleeThrowFrame(_this: *mut c_void, frame: *mut Stack
     let mut input = VrController::default();
     let (mut p, mut q, mut yaw) = ([0.0f32; 3], [0.0f32; 4], 0.0f32);
     // The hand holding the knife throws it: the left one while the weapon is in the left hand.
-    let left = weapon_in_left_hand();
+    let left = weapon_moved_by_left();
     let hand = if left { 0 } else { 1 };
     if !gesture_hand_frame(&mut head, &mut hands, &mut sequence, &mut stamp, true)
         || !hands[hand].valid
@@ -319,18 +340,17 @@ pub unsafe extern "C" fn VRMeleeThrowFrame(_this: *mut c_void, frame: *mut Stack
     out.push(v4(head.pos[0], head.pos[1], head.pos[2], 1.0));
 }
 /// Seconds since the first call (a real clock, not game time), shared by VRMeleeRealTime and Rust mechanics.
-pub fn melee_real_time() -> f32 {
-    static START: OnceLock<u64> = OnceLock::new();
-    // SAFETY: Win32 monotonic millisecond counter.
-    let start = *START.get_or_init(|| unsafe { GetTickCount64() });
-    let now = unsafe { GetTickCount64() };
-    (now.saturating_sub(start)) as f32 * 0.001
+/// Not GetTickCount64: it moves by 15.6 ms steps, so above 64 fps two frames in a row were given the same time, and
+/// every gesture measured from one frame to the next was lost.
+pub fn melee_real_seconds() -> f64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 /// VRMeleeRealTime() -> Float: seconds since the first call (a real clock, not game time).
 #[no_mangle]
 pub unsafe extern "C" fn VRMeleeRealTime(_this: *mut c_void, frame: *mut StackFrame, out: *mut f32, _unused: i64) {
     skip_params(frame);
-    put(out, melee_real_time());
+    put(out, melee_real_seconds() as f32);
 }
 /// VRMeleeTwoHandedActive() -> Bool.
 #[no_mangle]

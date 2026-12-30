@@ -52,6 +52,15 @@ pub fn is_embedded_real() -> bool {
     EMBEDDED_REAL.load(Relaxed)
 }
 
+/// The planted blade itself, 0 when there is none or a holster copy stands for it.
+pub(super) fn embedded_real_ptr() -> usize {
+    if !is_embedded_real() {
+        return 0;
+    }
+    let real = EMBEDDED_REAL_ENT.lock().ok().and_then(|g| g.0.as_ref().map(|(_, w, _)| w.lock()));
+    real.map_or(0, |w| w.instance as usize)
+}
+
 pub fn embedded_world_pose() -> Option<([f64; 3], [f64; 4])> {
     EMBEDDED_POSE.lock().ok().and_then(|g| g.map(|(_, p, q)| (p, q)))
 }
@@ -312,6 +321,8 @@ pub struct PlantedBladeState {
     pub embedded_count: u32,
     /// It fell from a body on this frame: `katana` has it from now on.
     pub fallen: Option<EmbeddedSurfaceBlade>,
+    /// This hand pulled it out on this frame: `katana` seats it there.
+    pub taken: Option<(EmbeddedSurfaceBlade, usize)>,
     pub last_pose: Option<Pose>,
 }
 
@@ -486,8 +497,7 @@ impl PlantedBladeState {
             support: spec.entity,
             bone: spec.bone,
             in_body: spec.in_body,
-            // A wall leaves the blade where the hand opened.
-            sink: if spec.in_body { spec.sink } else { 0.0 },
+            sink: spec.sink,
             lp,
             lq,
             out_local,
@@ -692,12 +702,12 @@ impl PlantedBladeState {
                             ps.grabbed();
                         }
                         if emb.visual_copy.is_none() && cur_weapon_ik == emb.item_key {
-                            // Still the real equipped weapon: re-attach directly to native hand slot!
-                            restore_or_cleanup_embedded(player, cur_weapon_ik, &emb);
+                            // Still the real equipped weapon: it goes to the hand that pulls.
                             give_up(stab, player, &emb, false, now);
                             publish_embedded_bridge(0, None, false);
                             play_haptic(if side == 0 { 1 } else { 2 }, 0.70, 45.0);
-                            return false;
+                            self.taken = Some((emb, side));
+                            return true;
                         } else if emb.item_id != [0, 0] {
                             let _ = holster::request_draw_item_id(player, emb.item_id);
                             emb.asked_at = Some(now);

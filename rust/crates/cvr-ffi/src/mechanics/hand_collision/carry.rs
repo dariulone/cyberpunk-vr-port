@@ -2530,6 +2530,10 @@ fn weight_tick(s: &mut State) {
 fn reach_busy(side: usize, near_pickup: bool) -> bool {
     super::super::reach::hand_busy(side + 1, near_pickup)
 }
+/// The hand closes on a blade: not on what lies beside it.
+fn blade_hand_busy(side: usize) -> bool {
+    super::super::blade_protocol::katana::hand_claims_grip(side)
+}
 fn vehicle_hand_busy(side: usize) -> bool {
     nat::<bool>("VRVehicleHandBusy", &[Value::Int32(side as i32)]) == Some(true)
 }
@@ -2567,7 +2571,7 @@ pub(super) fn carry(s: &mut State, allowed: bool, holder: Option<i32>, dt: f32, 
             } else if !grip {
                 release(s, side, true);
             }
-        } else if edge && mine && !reach_busy(side, true) {
+        } else if edge && mine && !reach_busy(side, true) && !blade_hand_busy(side) {
             carry_find(s, side, f, None, false);
             if s.carry.hold[side].is_none() {
                 dead_force(s, side, f);

@@ -8,7 +8,7 @@
 
 use super::balance::{qinv, qnorm, Pose, Q_ID};
 use super::{
-    classify_material, dot3, len3, play_haptic, play_sound, qrot, raycast_group, raycast_preset,
+    classify_material, dot3, len3, play_haptic, play_sound, qrot, raycast_group, raycast_static,
     sub3, v3_add, v3_mul, BladeGeom, SurfaceFamily, TraceHit,
 };
 use cvr_rig::vrik::blade_pose::{self, PenetrationEnd};
@@ -29,6 +29,8 @@ pub const FIRST: f32 = 0.02;
 pub const MIN_ROOM: f32 = 0.02;
 pub const KNIFE_FACTOR: f32 = 0.7;
 pub const KEEP: f32 = 0.018;
+/// A blade the arm could not bring nearer than this is not in the wall.
+pub const MAX_SHORT: f32 = 0.12;
 pub const RAIL_TTL: f32 = 0.35;
 pub const COOLDOWN: f64 = 0.35;
 pub const WINDOW: f64 = 0.075;
@@ -261,6 +263,20 @@ fn free_tip(blade_tip: [f32; 3], blade_wrist: Option<[f32; 3]>, raw_wrist: Optio
     blade_tip
 }
 
+/// The wrist bends, the tip stays in its hole. Along the blade it is the hand that decides: an arm too short to bring the
+/// tip there must not count as a hand that pulls.
+fn back_in_hole(fix: [f32; 3], off: [f32; 3], axis: [f32; 3]) -> [f32; 3] {
+    let off = sub3(off, v3_mul(axis, dot3(off, axis)));
+    let fix = v3_add(fix, v3_mul(off, FIX));
+    let far = len3(fix);
+    if far > MAX_FIX { v3_mul(fix, MAX_FIX / far) } else { fix }
+}
+
+/// Where the blade is when the hand opens: how deep, and how far it still has to go when the arm was too short for it.
+fn left_at(depth: f32, short: f32) -> (f32, f32) {
+    if short > 0.005 { (depth - short, short) } else { (depth, 0.0) }
+}
+
 fn entity_frame(entity: &WeakHandle) -> Option<Pose> {
     let h = entity.lock();
     if h.is_null() {
@@ -273,26 +289,16 @@ fn entity_frame(entity: &WeakHandle) -> Option<Pose> {
     finite3(p3).then_some(Pose { p: p3, q: q4 })
 }
 
-fn ray_surface_stab(sq: &Handle, a: [f32; 3], b: [f32; 3]) -> Option<TraceHit> {
-    if sq.is_null() {
-        return None;
-    }
-    let mut tr = TraceHit::default();
-    if raycast_preset(sq, a, b, "Bullet logic", false, &mut tr) {
-        // Never fall through to `Static` and stab a wall through an intervening NPC!
-        if tr.is_flesh || (!tr.entity.is_null() && crate::mechanics::menu_rt::is_a(&tr.entity, "ScriptedPuppet")) {
-            return None;
-        }
-        return Some(tr);
-    }
-    tr = TraceHit::default();
-    if raycast_group(sq, a, b, "Static", false, false, &mut tr)
-        && !tr.is_flesh
-        && (tr.entity.is_null() || !crate::mechanics::menu_rt::is_a(&tr.entity, "ScriptedPuppet"))
-    {
-        return Some(tr);
-    }
-    None
+/// Somebody, V included, or something they hold.
+fn is_somebody(hit: &TraceHit) -> bool {
+    hit.is_flesh
+        || !hit.entity.is_null()
+            && ["ScriptedPuppet", "gameItemObject"].iter().any(|class| crate::mechanics::menu_rt::is_a(&hit.entity, class))
+}
+
+/// The nearest of these that is not somebody.
+fn nearest_solid(from: [f32; 3], hits: impl Iterator<Item = TraceHit>) -> Option<TraceHit> {
+    hits.filter(|h| !is_somebody(h)).min_by(|x, y| len3(sub3(x.pos, from)).total_cmp(&len3(sub3(y.pos, from))))
 }
 
 /// The first solid thing between two points, whoever stands before it: a wall, the ground, a car, a table.
@@ -301,18 +307,41 @@ pub fn solid_between(a: [f32; 3], b: [f32; 3]) -> Option<TraceHit> {
     if sq.is_null() {
         return None;
     }
-    let body = |hit: &TraceHit| {
-        hit.is_flesh
-            || !hit.entity.is_null()
-                && ["ScriptedPuppet", "gameItemObject"].iter().any(|class| crate::mechanics::menu_rt::is_a(&hit.entity, class))
-    };
-    ["Static", "Terrain", "Vehicle", "Dynamic", "Destructible"]
-        .iter()
-        .filter_map(|group| {
-            let mut hit = TraceHit::default();
-            (raycast_group(&sq, a, b, group, false, false, &mut hit) && !body(&hit)).then_some(hit)
-        })
-        .min_by(|x, y| len3(sub3(x.pos, a)).total_cmp(&len3(sub3(y.pos, a))))
+    let hits = ["Static", "Terrain", "Vehicle", "Dynamic", "Destructible"].iter().filter_map(|group| {
+        let mut hit = TraceHit::default();
+        raycast_group(&sq, a, b, group, false, false, &mut hit).then_some(hit)
+    });
+    nearest_solid(a, hits).or_else(|| {
+        let mut hit = TraceHit::default();
+        (raycast_static(&sq, a, b, "Bullet logic", &mut hit) && !is_somebody(&hit)).then_some(hit)
+    })
+}
+
+/// How near a push came to going in: the gate that stopped it, and what it measured.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Try {
+    gate: u8,
+    why: &'static str,
+    speed: f32,
+    align: f32,
+    past: f32,
+}
+
+/// A blade held against something it does not enter, for one line in the log.
+struct Against {
+    since: f64,
+    seen: f64,
+    knife: bool,
+    face: f32,
+    best: Try,
+}
+
+impl Against {
+    fn keep(&mut self, t: Try) {
+        if (t.gate, t.speed) > (self.best.gate, self.best.speed) {
+            self.best = t;
+        }
+    }
 }
 
 struct ActiveStab {
@@ -325,6 +354,8 @@ struct ActiveStab {
     peak: f32,
     shift: [f32; 3],
     fix: [f32; 3],
+    /// How far the shown tip is from its place in the wall.
+    short: f32,
     entry0: [f32; 3],
     entry: [f32; 3],
     axis: [f32; 3],
@@ -396,6 +427,8 @@ pub struct SurfaceStabState {
     motion: [VecDeque<MotionSample>; 2],
     free_at: [f64; 2],
     left: Option<LeftStab>,
+    tried: [Option<Try>; 2],
+    against: [Option<Against>; 2],
     pub stab_count: u32,
 }
 
@@ -406,6 +439,8 @@ impl Default for SurfaceStabState {
             motion: [VecDeque::with_capacity(12), VecDeque::with_capacity(12)],
             free_at: [-10.0, -10.0],
             left: None,
+            tried: [None; 2],
+            against: [None, None],
             stab_count: 0,
         }
     }
@@ -464,6 +499,42 @@ impl SurfaceStabState {
         }
     }
 
+    fn refuse<T>(&mut self, side: usize, gate: u8, why: &'static str, (speed, align, past): (f32, f32, f32)) -> Option<T> {
+        self.tried[side] = Some(Try { gate, why, speed, align, past });
+        None
+    }
+
+    /// Something else than the push itself keeps the blade from going in.
+    pub fn barred(&mut self, side: usize, why: &'static str) {
+        let _: Option<()> = self.refuse(side, 1, why, (0.0, 0.0, 0.0));
+    }
+
+    /// `touching`: the blade in this hand rests on a surface of this normal.
+    pub fn note_against(&mut self, side: usize, blade: Option<&BladeGeom>, touching: Option<[f32; 3]>, now: f64) {
+        let tried = self.tried[side].take();
+        if self.sides[side].is_some() {
+            self.against[side] = None;
+            return;
+        }
+        if let (Some(b), Some(normal)) = (blade.filter(|b| b.is_katana || b.is_knife), touching) {
+            let a = self.against[side].get_or_insert(Against { since: now, seen: now, knife: b.is_knife, face: 0.0, best: Try::default() });
+            a.seen = now;
+            a.face = unit3(sub3(b.tip, b.base)).map_or(0.0, |axis| -dot3(normal, axis));
+            if let Some(t) = tried {
+                a.keep(t);
+            }
+        } else if self.against[side].as_ref().is_some_and(|a| now - a.seen > 0.15) {
+            let Some(a) = self.against[side].take() else { return };
+            if a.seen - a.since > 0.08 {
+                cvr_host::log!(
+                    "[blade_protocol] blade against a surface, not in: hand {side}, {}, {}, {:.2} m/s, align {:.2}, hand {:.1} cm past, facing {:.2}, {:.1} s\n",
+                    if a.knife { "knife" } else { "katana" }, if a.best.why.is_empty() { "no push" } else { a.best.why },
+                    a.best.speed, a.best.align, a.best.past * 100.0, a.face, a.seen - a.since
+                );
+            }
+        }
+    }
+
     /// Scan for a new surface stab on `side` (`surface_stab.lua:122-164`).
     /// Returns `Some((pos, normal, raw_mat_text))` when a new stab engages so `effects.rs` can spawn burst/decal/cue!
     #[allow(clippy::too_many_arguments)]
@@ -490,32 +561,36 @@ impl SurfaceStabState {
             return None;
         }
         let axis = unit3(sub3(blade.tip, blade.base))?;
-        let (speed, align) = eval_gesture(&self.motion[side], axis)?;
-        if align < ALIGN || speed < LEAN_SPEED {
-            return None;
-        }
         let free = free_tip(blade.tip, blade_wrist, raw_wrist);
         let ahead = dot3(sub3(free, blade.tip), axis).max(0.0);
+        let Some((speed, align)) = eval_gesture(&self.motion[side], axis) else {
+            return self.refuse(side, 1, "no gesture read", (0.0, 0.0, ahead));
+        };
+        if align < ALIGN || speed < LEAN_SPEED {
+            return self.refuse(side, 2, if speed < LEAN_SPEED { "too slow" } else { "not along the blade" }, (speed, align, ahead));
+        }
         let size = len3(sub3(blade.tip, blade.base));
-        let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
+        // From just in front of the guard: on a knife that is in V's own fist, which must not hide the wall.
         let start = v3_add(blade.tip, v3_mul(axis, -(size * 0.85).min(BEHIND + 0.15)));
         let end = v3_add(blade.tip, v3_mul(axis, ahead + 0.01));
-        let hit = ray_surface_stab(&sq, start, end)?;
+        let Some(hit) = solid_between(start, end) else {
+            return self.refuse(side, 3, "nothing in front", (speed, align, ahead));
+        };
         let normal = unit3(hit.normal)?;
         if -dot3(normal, axis) < FACE {
-            return None;
+            return self.refuse(side, 4, "across the surface", (speed, align, ahead));
         }
         let deep = dot3(sub3(free, hit.pos), axis);
         let shown = dot3(sub3(blade.tip, hit.pos), axis);
         let req_enter = if speed >= SPEED { ENTER } else { LEAN };
         if shown > BEHIND || deep < req_enter {
-            return None;
+            return self.refuse(side, 5, if shown > BEHIND { "already through" } else { "not deep enough" }, (speed, align, deep));
         }
         let mat_name = CName(hit.material_cname).text().to_string();
         let spec = stab_material_of(&mat_name);
         let room = spec.depth * if blade.is_knife { KNIFE_FACTOR } else { 1.0 };
         if room < MIN_ROOM {
-            return None;
+            return self.refuse(side, 6, "too hard", (speed, align, deep));
         }
         let (entity_opt, frame) = if !hit.entity.is_null() {
             let wh = WeakHandle::from_handle(&hit.entity);
@@ -548,6 +623,7 @@ impl SurfaceStabState {
             peak: first,
             shift,
             fix: [0.0; 3],
+            short: 0.0,
             entry0: hit.pos,
             entry: hit.pos,
             axis,
@@ -560,6 +636,10 @@ impl SurfaceStabState {
         });
         self.motion[side].clear();
         self.stab_count += 1;
+        cvr_host::log!(
+            "[blade_protocol] blade in the surface: hand {side}, {} in {mat_name}, {speed:.2} m/s, align {align:.2}, hand {:.1} cm in, room {:.1} cm\n",
+            if blade.is_knife { "knife" } else { "katana" }, deep * 100.0, room * 100.0
+        );
         super::combat_guards::mute_surface_hits(0.25);
         play_haptic(if side == 0 { 1 } else { 2 }, 1.0, 60.0);
         Some((hit.pos, normal, mat_name))
@@ -612,6 +692,12 @@ impl SurfaceStabState {
                 tel.end,
                 PenetrationEnd::Extracted | PenetrationEnd::Lateral | PenetrationEnd::Rip | PenetrationEnd::Overrun
             );
+            if let Some(st) = self.sides[side].as_ref() {
+                cvr_host::log!(
+                    "[blade_protocol] blade out of the surface: hand {side}, {:?}, {:.1} cm at most, {:.1} s, arm {:.1} cm short\n",
+                    tel.end, st.peak * 100.0, now - st.at, st.short * 100.0
+                );
+            }
             self.release(player, side, out, now);
             return false;
         }
@@ -629,12 +715,9 @@ impl SurfaceStabState {
         if let Some(b) = blade {
             if finite3(b.tip) && (now - st.at) > 0.02 {
                 let off = sub3(v3_add(st.entry, v3_mul(st.axis, st.depth)), b.tip);
+                st.short = dot3(off, st.axis);
                 if len3(off) < 0.25 {
-                    st.fix = v3_add(st.fix, v3_mul(off, FIX));
-                    let far = len3(st.fix);
-                    if far > MAX_FIX {
-                        st.fix = v3_mul(st.fix, MAX_FIX / far);
-                    }
+                    st.fix = back_in_hole(st.fix, off, st.axis);
                 }
             }
         }
@@ -663,17 +746,18 @@ impl SurfaceStabState {
 
     pub fn can_leave(&self, side: usize) -> Option<LeaveSpec> {
         let st = self.sides.get(side)?.as_ref()?;
-        if st.depth < KEEP {
+        if st.depth < KEEP || st.short > MAX_SHORT {
             return None;
         }
+        let (depth, sink) = left_at(st.depth, st.short);
         Some(LeaveSpec {
             entity: st.entity.clone(),
             bone: None,
             in_body: false,
             entry: st.entry,
             axis: st.axis,
-            depth: st.depth,
-            sink: (st.room - st.depth).clamp(0.0, 0.2),
+            depth,
+            sink,
         })
     }
 
@@ -710,10 +794,9 @@ impl SurfaceStabState {
         if !finite3(player_pos) || len3(sub3(entry, player_pos)) > SEEN_DIST {
             return WatchStatus::Held;
         }
-        let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
         let a = v3_add(entry, v3_mul(normal, 0.06));
         let b = v3_add(entry, v3_mul(normal, -0.06));
-        if ray_surface_stab(&sq, a, b).is_some() {
+        if solid_between(a, b).is_some() {
             st.missed = 0;
             WatchStatus::Held
         } else {
@@ -757,6 +840,89 @@ mod tests {
         let metal = stab_material_of("metal_beam");
         assert!((metal.depth - 0.045).abs() < 1e-5 && metal.cue == Some("w_melee_katana_impact_block"));
         assert_eq!(stab_material_of("flesh_torso").depth, 0.0);
+    }
+
+    /// The hand 9 cm past the wall, for two seconds at 90 Hz; the arm brings the blade to `short` of its place.
+    fn held_in_a_wall(short: f32, aside: f32) -> (bool, f32, [f32; 3]) {
+        use cvr_physhands::bp_blade_math::{BladeConstraint, Vec3};
+        let axis = [0.0, 1.0, 0.0];
+        let (hand, shift) = (Vec3::new(0.0, 0.09, 0.0), [0.0, -0.07, 0.0]);
+        let mut c = BladeConstraint::new();
+        let (mut fix, mut depth) = ([0.0; 3], FIRST);
+        let mut set = |c: &mut BladeConstraint, s: [f32; 3], depth: f32, at: u64| {
+            assert!(c.configure_penetration(Vec3::from_arr(s), Vec3::from_arr(axis), depth, 1.36, 0.042, RAIL_TTL, at, true));
+        };
+        set(&mut c, [0.0; 3], depth, 1000);
+        for frame in 0..180u64 {
+            let at = 1000 + frame * 11;
+            set(&mut c, v3_add(shift, fix), depth, at);
+            c.apply_pose(hand, None, at, 0.0);
+            let tel = c.penetration_telemetry(at);
+            if !tel.active {
+                return (false, tel.depth, fix);
+            }
+            depth = tel.depth;
+            fix = back_in_hole(fix, [aside - fix[0], short, 0.0], axis);
+        }
+        (true, depth, fix)
+    }
+
+    #[test]
+    fn an_arm_too_short_for_the_wall_does_not_pull_the_blade_out() {
+        let (held, depth, _) = held_in_a_wall(0.0, 0.0);
+        assert!(held && depth >= KEEP, "a plain thrust: {held}, {depth}");
+        let (held, depth, fix) = held_in_a_wall(0.04, 0.0);
+        assert!(held && depth >= KEEP, "4 cm short: held {held}, {:.1} cm in, corrected by {fix:?}", depth * 100.0);
+        // What the correction is for.
+        let (held, _, fix) = held_in_a_wall(0.0, 0.03);
+        assert!(held && (fix[0] - 0.03).abs() < 1e-3, "a bent wrist: {fix:?}");
+    }
+
+    #[test]
+    fn a_blade_left_short_of_the_wall_goes_in() {
+        assert_eq!(left_at(0.04, 0.0), (0.04, 0.0), "it stays where the hand opened");
+        let (depth, sink) = left_at(0.04, 0.05);
+        assert!((depth + 0.01).abs() < 1e-6 && (sink - 0.05).abs() < 1e-6, "{depth}, {sink}");
+    }
+
+    #[test]
+    fn the_wall_is_found_behind_the_hand_that_holds_the_knife() {
+        let hit = |y: f32, is_flesh: bool| TraceHit { pos: [0.0, y, 0.0], is_flesh, ..Default::default() };
+        let from = [0.0; 3];
+        let wall = nearest_solid(from, [hit(0.01, true), hit(0.30, false), hit(0.12, false)].into_iter()).expect("a wall");
+        assert_eq!(wall.pos[1], 0.12, "past V's own hand, the nearest");
+        assert!(nearest_solid(from, [hit(0.01, true)].into_iter()).is_none(), "a body alone is no wall");
+    }
+
+    #[test]
+    fn a_thrust_is_read_on_every_frame_of_a_120_hz_headset() {
+        let mut stab = SurfaceStabState::default();
+        let start = std::time::Instant::now();
+        let mut read = 0;
+        for frame in 0..30u32 {
+            while start.elapsed().as_secs_f64() < f64::from(frame) / 120.0 {
+                std::hint::spin_loop();
+            }
+            let y = start.elapsed().as_secs_f32();
+            let blade = BladeGeom {
+                base: [0.0, y - 0.2, 0.0],
+                tip: [0.0, y, 0.0],
+                prev_tip: [0.0; 3],
+                normal: [1.0, 0.0, 0.0],
+                edge: [0.0, 0.0, 1.0],
+                vel: [0.0; 3],
+                speed: 0.0,
+                is_hybrid: false,
+                is_katana: false,
+                is_knife: true,
+                heat_exempt: true,
+            };
+            stab.record(1, Some(&blade), None, None, [0.0; 3], crate::mechanics::melee::real_time());
+            if frame >= 3 && eval_gesture(&stab.motion[1], [0.0, 1.0, 0.0]).is_some_and(|(speed, align)| speed > SPEED && align > 0.99) {
+                read += 1;
+            }
+        }
+        assert!(read >= 25, "a steady 1 m/s thrust was read on {read} of 27 frames");
     }
 
     #[test]

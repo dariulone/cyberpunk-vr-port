@@ -588,7 +588,8 @@ pub enum PairState {
     Changed = 10,
 }
 
-/// Exact 1:1 `climb_ik::seatSword`.
+/// `climb_ik::seatSword`. `held`: both hands are already on the sword. How a wrist can turn says whether a hand may
+/// take the sword, not whether it keeps it: from then on only a hand that really goes away leaves it.
 pub fn seat_sword<RP, RR, RL, WL>(
     count: usize,
     parents: &[i16],
@@ -597,6 +598,7 @@ pub fn seat_sword<RP, RR, RL, WL>(
     relative: [f32; 4],
     contacts: SwordPair,
     progress: f32,
+    held: bool,
     pos: RP,
     rot: RR,
     read_local_rot: RL,
@@ -641,14 +643,23 @@ where
     let actual = sub3(b, a);
     let rail_len = len3(rail);
     let actual_len = len3(actual);
-    if !(rail_len > 0.06 && rail_len < 1.1 && actual_len > 0.025 && (actual_len - rail_len).abs() < 0.32) {
+    if !(rail_len > 0.06
+        && rail_len < 1.1
+        && (held || actual_len > 0.025)
+        && (actual_len - rail_len).abs() < 0.32)
+    {
         return (PairState::TooFar, zero_out.0, zero_out.1);
     }
     let swing = turn_between(expected, actual);
-    if !(swing[3] > 0.50) {
+    if !held && !(swing[3] > 0.50) {
         return (PairState::TooFar, zero_out.0, zero_out.1);
     }
-    let weight = (rail_len * 3.5).clamp(0.45, 1.0);
+    let mut weight = (rail_len * 3.5).clamp(0.45, 1.0);
+    if held {
+        // Past 120 deg the line between the hands says less and less, down to nothing at 180: the sword never flips.
+        let past = ((2.0 * swing[3].clamp(0.0, 1.0).acos().to_degrees() - 120.0) / 60.0).clamp(0.0, 1.0);
+        weight *= (1.0 - past * past * (3.0 - 2.0 * past)) * (actual_len / 0.06).min(1.0);
+    }
     let Some(bend) = unit_rotation([
         swing[0] * weight,
         swing[1] * weight,
@@ -660,7 +671,7 @@ where
     let aim = qmul(bend, primary);
     let orientation = qmul(aim, relative);
     let twist = qmul(qinv(support), orientation);
-    if !(twist[3].abs() >= 0.608_76) {
+    if !held && !(twist[3].abs() >= 0.608_76) {
         // 105 deg support wrist twist guard
         return (PairState::Twist, zero_out.0, orientation);
     }
@@ -669,7 +680,8 @@ where
         mul3(sub3(add3(a, b), qrot(aim, rail)), 0.5),
         qrot(aim, contacts.first),
     );
-    for _ in 0..5 {
+    let (tries, lead_most, free_most) = if held { (24, 0.40, 0.50) } else { (5, 0.185, 0.255) };
+    for _ in 0..tries {
         for s in [lead, other] {
             let su = s as usize;
             let upper = pos(17 + su);
@@ -690,7 +702,7 @@ where
         }
     }
     let target = add3(start, span);
-    if !(len3(sub3(start, pos(hand))) < 0.185 && len3(sub3(target, pos(free))) < 0.255) {
+    if !(len3(sub3(start, pos(hand))) < lead_most && len3(sub3(target, pos(free))) < free_most) {
         return (PairState::Reach, target, orientation);
     }
     let t = progress * progress * (3.0 - 2.0 * progress);
@@ -804,6 +816,8 @@ struct BridgeState {
     confirmed_seat: SupportSeat,
     last_pair: PairState,
     timeline: SupportTimeline,
+    /// The timeline generation both hands were last confirmed on the sword in.
+    seated_in: u64,
     support_used: u64,
     wipe_stop: WipeStop,
     regrip: RegripState,
@@ -816,10 +830,18 @@ impl Default for BridgeState {
             confirmed_seat: SupportSeat::default(),
             last_pair: PairState::Moving,
             timeline: SupportTimeline::default(),
+            seated_in: 0,
             support_used: 0,
             wipe_stop: WipeStop::EMPTY,
             regrip: RegripState::default(),
         }
+    }
+}
+
+impl BridgeState {
+    /// Both hands have been on the sword since this hold began.
+    fn held(&self) -> bool {
+        self.seated_in != 0 && self.seated_in == self.timeline.generation
     }
 }
 
@@ -855,6 +877,7 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
         issued: 0,
         committed: 0,
     },
+    seated_in: 0,
     support_used: 0,
     wipe_stop: WipeStop::EMPTY,
     regrip: RegripState {
@@ -1280,6 +1303,7 @@ pub unsafe fn apply_support(bone_buf: *mut u8, count: i32) -> bool {
     }
     let mut seat = SupportSeat::default();
     let mut sample = TimelineSample::default();
+    let mut held = false;
     let mut request = WristTarget::default();
 
     TLS_SUPPORT.with(|cell| {
@@ -1293,6 +1317,7 @@ pub unsafe fn apply_support(bone_buf: *mut u8, count: i32) -> bool {
             if let Ok(mut b) = BRIDGE.lock() {
                 seat = b.support_seat;
                 sample = b.timeline.sample(now);
+                held = b.held();
                 tls.pending.requested = seat;
                 tls.pending.sample = sample;
                 if !seat.sword && tls.arm_generation != b.timeline.generation {
@@ -1338,6 +1363,7 @@ pub unsafe fn apply_support(bone_buf: *mut u8, count: i32) -> bool {
             seat.turn,
             seat.contacts,
             sample.progress,
+            held,
             pos,
             rot,
             read_local,
@@ -1455,6 +1481,7 @@ pub unsafe fn confirm_support() {
             };
             b.support_used = if reached { now_ms() } else { 0 };
             if reached {
+                b.seated_in = check.sample.generation;
                 b.confirmed_seat = check.requested;
             }
         }
@@ -1505,13 +1532,13 @@ mod tests {
         lp[21] = [0.0, 0.28, -0.05];
         parents[24] = 21;
         lp[24] = [-0.05, 0.26, 0.0];
-        // Slight initial yaw/pitch so arms aren't degenerate
+        // Slight initial yaw so arms aren't degenerate, the wrists 17 cm apart
         let qz = |deg: f32| {
             let h = deg.to_radians() * 0.5;
             [0.0, 0.0, h.sin(), h.cos()]
         };
-        lr[17] = qz(-15.0);
-        lr[18] = qz(15.0);
+        lr[17] = qz(-5.0);
+        lr[18] = qz(5.0);
         (parents, lp, lr)
     }
 
@@ -1606,6 +1633,7 @@ mod tests {
                 rel,
                 contacts,
                 u,
+                false,
                 |i| mp0[i],
                 |i| mr0[i],
                 |i| lr_init[i],
@@ -1635,6 +1663,100 @@ mod tests {
         }
     }
 
+    /// Both arms of the test rig solved for a sword seen `at` and `rel` from the lead wrist.
+    fn solve(at: [f32; 3], rel: [f32; 4], held: bool) -> (PairState, [f32; 4], f32, f32) {
+        let (parents, lp, lr_init) = make_fpp_rig();
+        let (mp0, mr0) = fk_build(&lp, &lr_init, &parents);
+        let mut lr = lr_init.clone();
+        let (state, _, orient) = seat_sword(
+            parents.len(),
+            &parents,
+            1,
+            at,
+            rel,
+            SwordPair::default(),
+            1.0,
+            held,
+            |i| mp0[i],
+            |i| mr0[i],
+            |i| lr_init[i],
+            |i, q| lr[i] = q,
+        );
+        let (mp1, mr1) = fk_build(&lp, &lr, &parents);
+        let (p, q) = (add3(mp1[24], qrot(mr1[24], at)), qmul(mr1[24], rel));
+        assert!(state != PairState::Seated || contact_reached(p, q, mp1[23], mr1[23]), "both hands off the sword");
+        (state, orient, len3(sub3(mp1[24], mp0[24])), len3(sub3(mp1[23], mp0[23])))
+    }
+
+    /// The free wrist of the test rig seen from the lead wrist.
+    fn rig_pair() -> ([f32; 3], [f32; 4]) {
+        let (parents, lp, lr) = make_fpp_rig();
+        let (mp, mr) = fk_build(&lp, &lr, &parents);
+        let back = qinv(mr[24]);
+        (qrot(back, sub3(mp[23], mp[24])), qmul(back, mr[23]))
+    }
+
+    fn about(axis: usize, deg: f32) -> [f32; 4] {
+        let h = deg.to_radians() * 0.5;
+        let mut q = [0.0, 0.0, 0.0, h.cos()];
+        q[axis] = h.sin();
+        q
+    }
+
+    #[test]
+    fn a_held_sword_never_leaves_the_second_hand_because_of_its_wrist() {
+        let (at, rel) = rig_pair();
+        assert_eq!(solve(at, qmul(rel, about(1, 130.0)), false).0, PairState::Twist, "not taken so");
+        for axis in 0..3 {
+            for deg in (0..360).step_by(10) {
+                let (state, ..) = solve(at, qmul(rel, about(axis, deg as f32)), true);
+                assert_eq!(state, PairState::Seated, "axis {axis}, {deg} deg");
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_sword_stays_in_both_hands_whichever_way_it_points() {
+        let (at, rel) = rig_pair();
+        // On the handle and on the blade: the hands 9 cm to 26 cm apart along the sword.
+        for apart in [0.09f32, 0.17, 0.26] {
+            let near = mul3(at, apart / len3(at));
+            for axis in 0..3 {
+                let mut before: Option<[f32; 4]> = None;
+                for deg in 0..=360 {
+                    let turn = about(axis, deg as f32);
+                    let (state, orient, lead, free) = solve(qrot(turn, near), qmul(turn, rel), true);
+                    assert_eq!(state, PairState::Seated, "{apart} m, axis {axis}, {deg} deg: {lead:.3} m {free:.3} m");
+                    if let Some(b) = before {
+                        let cos = b.iter().zip(orient).map(|(a, b)| a * b).sum::<f32>().abs().min(1.0);
+                        let step = 2.0 * cos.acos().to_degrees();
+                        assert!(step < 6.0, "{apart} m, axis {axis}: the sword jumps {step:.0} deg at {deg} deg");
+                    }
+                    before = Some(orient);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_that_really_goes_away_still_lets_go() {
+        let (at, rel) = rig_pair();
+        assert_eq!(solve(mul3(at, 0.09 / len3(at)), rel, false).0, PairState::Seated);
+        assert_eq!(solve(mul3(at, (len3(at) + 0.33) / len3(at)), rel, true).0, PairState::TooFar);
+    }
+
+    #[test]
+    fn a_new_hold_is_not_a_held_one() {
+        let mut b = BridgeState::default();
+        assert!(!b.held());
+        b.timeline.reset(1000);
+        assert!(!b.held());
+        b.seated_in = b.timeline.generation;
+        assert!(b.held());
+        b.timeline.reset(2000);
+        assert!(!b.held(), "the order lapsed: both hands start again");
+    }
+
     #[test]
     fn seat_sword_rejects_twist_and_rolls_back_atomically_on_reach_failure() {
         let (parents, lp, lr_init) = make_fpp_rig();
@@ -1655,6 +1777,7 @@ mod tests {
             rel_twisted,
             SwordPair::default(),
             1.0,
+            false,
             |i| mp0[i],
             |i| mr0[i],
             |i| lr_init[i],
