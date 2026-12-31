@@ -41,8 +41,8 @@ const EDGE_MESHES_RIGHT: [u64; 3] = [13_873_959_305_800_823_305, 12_742_805_585_
 const MECHANISM_MESHES_LEFT: [u64; 2] = [1_493_641_883_745_618_612, 12_549_198_157_465_642_982];
 const MECHANISM_MESHES_RIGHT: [u64; 2] = [17_172_489_714_109_460_529, 15_397_803_133_116_183_675];
 /// Vanilla holstered Mantis forearm meshes (`a0_003_{ma,wa}__mantisblade_holstered_{left,right}.mesh`) used to sample V's real skin `meshAppearance` & `chunkMask`.
-const STOWED_MESHES_LEFT: [u64; 2] = [6_127_034_598_553_171_477, 17_818_719_621_840_731_881];
-const STOWED_MESHES_RIGHT: [u64; 2] = [12_275_241_482_274_102_548, 13_453_569_752_540_220_323];
+const STOWED_MESHES_LEFT: [u64; 2] = [6_425_049_843_978_974_652, 6_221_173_500_735_319_214];
+const STOWED_MESHES_RIGHT: [u64; 2] = [15_245_066_974_529_976_177, 12_719_771_951_750_588_747];
 const THERMAL_IDLE_FX: &str = "base\\fx\\weapons\\cyberware\\mantisblades\\idle\\w_mantisblades_idle_thermal.effect";
 const HOLSTER_HANDOFF_SECS: f64 = 1.0;
 const DEPLOYED_SKIN_LEFT: [u64; 5] = [
@@ -59,6 +59,43 @@ const DEPLOYED_SKIN_RIGHT: [u64; 5] = [
     17_687_735_962_381_215_728,
     11_971_601_624_094_272_895,
 ];
+
+/// The chunks of the holstered arm meshes that belong to that arm.
+const STOWED_CHUNKS: [u64; 2] = [15, 7];
+
+/// Appearance and chunks of the closed arm shown while its blade is in: the player's own when they were seen.
+fn sleeve_look(seen: [Option<(u64, u64)>; 2], side: usize) -> (u64, u64) {
+    seen[side].unwrap_or((seen[1 - side].map_or(CName::hashed("default").0, |(look, _)| look), STOWED_CHUNKS[side]))
+}
+
+fn set_chunks(component: &Handle, mask: u64) {
+    if let Some(f) = rt::field(component, "chunkMask") {
+        // SAFETY: the engine's own u64 field of a live component.
+        unsafe { *(f.ptr as *mut u64) = mask };
+    }
+    let _ = crate::engine_objects::component_refresh_appearance(component);
+}
+
+/// When to look for the parts of a stowed arm: the game attaches them late, and turns them on again with the other blade.
+#[derive(Default)]
+struct PartsWatch {
+    stowed: Option<[bool; 2]>,
+    burst: f64,
+    next: f64,
+}
+
+impl PartsWatch {
+    fn due(&mut self, stowed: [bool; 2], now: f64) -> bool {
+        if self.stowed != Some(stowed) {
+            (self.stowed, self.burst, self.next) = (Some(stowed), now + 0.25, now);
+        }
+        if stowed == [false; 2] || now >= self.burst && now < self.next {
+            return false;
+        }
+        self.next = now + 0.10;
+        true
+    }
+}
 
 /// Exact Blade Protocol progressive draw cues (`init.lua:8800-8804`).
 const DRAW_SOUND_CUES: [&[&str]; 3] = [
@@ -224,7 +261,7 @@ pub struct DeployState {
     stowed_look: [Option<(u64, u64)>; 2],
     hidden_edge_parts: [Vec<WeakHandle>; 2],
     hidden_skin_parts: [Vec<(WeakHandle, u64)>; 2],
-    last_parts_scan: f64,
+    parts_watch: PartsWatch,
     last_stowed_look_scan: f64,
     holster_handoff_until: f64,
     thermal_fx: [Option<Handle>; 2],
@@ -254,6 +291,8 @@ impl DeployState {
     }
 
     pub fn reset(&mut self) {
+        self.show_parts(0);
+        self.show_parts(1);
         for fx in &mut self.thermal_fx {
             if let Some(h) = fx.take() {
                 if !h.is_null() {
@@ -275,7 +314,7 @@ impl DeployState {
         self.stowed_look = [None, None];
         self.hidden_edge_parts = [Vec::new(), Vec::new()];
         self.hidden_skin_parts = [Vec::new(), Vec::new()];
-        self.last_parts_scan = -10.0;
+        self.parts_watch = PartsWatch::default();
         self.last_stowed_look_scan = -10.0;
         self.holster_handoff_until = 0.0;
         self.thermal_stop_at = -10.0;
@@ -459,7 +498,7 @@ impl DeployState {
             self.stowed_look = [None, None];
             self.hidden_edge_parts = [Vec::new(), Vec::new()];
             self.hidden_skin_parts = [Vec::new(), Vec::new()];
-            self.last_parts_scan = -10.0;
+            self.parts_watch = PartsWatch::default();
             self.last_stowed_look_scan = -10.0;
             self.sleeves_probed = false;
             self.sleeves_visible = [None, None];
@@ -530,21 +569,8 @@ impl DeployState {
         }
     }
 
-    fn refresh_stowed_parts(&mut self, player: &Handle, now: f64) {
-        self.last_parts_scan = now;
-        // Restore any previously hidden skin masks before rebuilding list so we never lose saved masks.
-        for side in 0..2 {
-            let mut prev_masks: Vec<(usize, u64)> = Vec::new();
-            for (wh, orig_mask) in &self.hidden_skin_parts[side] {
-                let c = wh.lock();
-                if !c.is_null() {
-                    prev_masks.push((c.instance as usize, *orig_mask));
-                }
-            }
-            self.hidden_edge_parts[side].clear();
-            self.hidden_skin_parts[side].clear();
-            let _ = prev_masks; // handled below via lookup map
-        }
+    /// Turn off what a stowed arm must not show. Only what is on now: that is what `show_parts` gives back.
+    fn hide_stowed_parts(&mut self, player: &Handle, stowed: [bool; 2]) {
         let mut owners: Vec<Handle> = vec![player.clone()];
         for slot in [
             "AttachmentSlots.WeaponRight",
@@ -557,8 +583,8 @@ impl DeployState {
                 owners.push(it);
             }
         }
-        let light_l = CName::hashed("Light1L_Heat_Blade").0;
-        let light_r = CName::hashed("Light1R_Heat_Blade").0;
+        let lights = [CName::hashed("Light1L_Heat_Blade").0, CName::hashed("Light1R_Heat_Blade").0];
+        let same = |w: &WeakHandle, h: &Handle| w.lock().instance == h.instance;
         for owner in &owners {
             for &[inst, _] in unsafe { crate::anim_lookup::components(owner.instance as usize) } {
                 if inst == 0 {
@@ -568,46 +594,62 @@ impl DeployState {
                 if h.is_null() {
                     continue;
                 }
-                let cname = rt::field(&h, "name")
-                    .map(|f| unsafe { *(f.ptr as *const u64) })
-                    .unwrap_or(0);
-                if cname == light_l {
-                    self.hidden_edge_parts[0].push(WeakHandle::from_handle(&h));
-                    continue;
+                let read = |name: &str| rt::field(&h, name).map(|f| unsafe { *(f.ptr as *const u64) });
+                let name = read("name").unwrap_or(0);
+                let mut edge = lights.iter().position(|&l| l == name);
+                let mut skin = None;
+                if edge.is_none() {
+                    if !r::is_a(&h, "entMeshComponent") && !r::is_a(&h, "entSkinnedMeshComponent") {
+                        continue;
+                    }
+                    let mesh = read("mesh").unwrap_or(0);
+                    if EDGE_MESHES_LEFT.contains(&mesh) || MECHANISM_MESHES_LEFT.contains(&mesh) {
+                        edge = Some(0);
+                    } else if EDGE_MESHES_RIGHT.contains(&mesh) || MECHANISM_MESHES_RIGHT.contains(&mesh) {
+                        edge = Some(1);
+                    } else if DEPLOYED_SKIN_LEFT.contains(&mesh) {
+                        skin = Some(0);
+                    } else if DEPLOYED_SKIN_RIGHT.contains(&mesh) {
+                        skin = Some(1);
+                    }
                 }
-                if cname == light_r {
-                    self.hidden_edge_parts[1].push(WeakHandle::from_handle(&h));
-                    continue;
+                if let Some(side) = edge.filter(|&s| stowed[s]) {
+                    if r::b(&h, "IsEnabled", &[]) {
+                        rt::call(&h, "Toggle", &[A::B(false)]);
+                        if !self.hidden_edge_parts[side].iter().any(|w| same(w, &h)) {
+                            self.hidden_edge_parts[side].push(WeakHandle::from_handle(&h));
+                        }
+                    }
+                } else if let Some(side) = skin.filter(|&s| stowed[s]) {
+                    let mask = read("chunkMask").unwrap_or(0);
+                    if mask != 0 {
+                        set_chunks(&h, 0);
+                        self.hidden_skin_parts[side].retain(|(w, _)| !same(w, &h));
+                        self.hidden_skin_parts[side].push((WeakHandle::from_handle(&h), mask));
+                    }
                 }
-                if !r::is_a(&h, "entMeshComponent") && !r::is_a(&h, "entSkinnedMeshComponent") {
-                    continue;
-                }
-                let mh = rt::field(&h, "mesh")
-                    .map(|f| unsafe { *(f.ptr as *const u64) })
-                    .unwrap_or(0);
-                if EDGE_MESHES_LEFT.contains(&mh) || MECHANISM_MESHES_LEFT.contains(&mh) {
-                    self.hidden_edge_parts[0].push(WeakHandle::from_handle(&h));
-                } else if EDGE_MESHES_RIGHT.contains(&mh) || MECHANISM_MESHES_RIGHT.contains(&mh) {
-                    self.hidden_edge_parts[1].push(WeakHandle::from_handle(&h));
-                } else if DEPLOYED_SKIN_LEFT.contains(&mh) {
-                    let mask = rt::field(&h, "chunkMask")
-                        .map(|f| unsafe { *(f.ptr as *const u64) })
-                        .unwrap_or(u64::MAX);
-                    let saved = if mask != 0 { mask } else { u64::MAX };
-                    self.hidden_skin_parts[0].push((WeakHandle::from_handle(&h), saved));
-                } else if DEPLOYED_SKIN_RIGHT.contains(&mh) {
-                    let mask = rt::field(&h, "chunkMask")
-                        .map(|f| unsafe { *(f.ptr as *const u64) })
-                        .unwrap_or(u64::MAX);
-                    let saved = if mask != 0 { mask } else { u64::MAX };
-                    self.hidden_skin_parts[1].push((WeakHandle::from_handle(&h), saved));
-                }
+            }
+        }
+    }
+
+    fn show_parts(&mut self, side: usize) {
+        for w in std::mem::take(&mut self.hidden_edge_parts[side]) {
+            let c = w.lock();
+            if !c.is_null() {
+                rt::call(&c, "Toggle", &[A::B(true)]);
+            }
+        }
+        for (w, mask) in std::mem::take(&mut self.hidden_skin_parts[side]) {
+            let c = w.lock();
+            if !c.is_null() {
+                set_chunks(&c, mask);
             }
         }
     }
 
     fn sync_sleeves(&mut self, player: &Handle, mantis_equipped: bool, now: f64) {
         if !mantis_equipped {
+            self.parts_watch = PartsWatch::default();
             if self.has_mantis_installed
                 && (self.stowed_look[0].is_none() || self.stowed_look[1].is_none())
                 && (self.last_stowed_look_scan <= 0.0 || (now - self.last_stowed_look_scan) >= 2.0)
@@ -615,28 +657,18 @@ impl DeployState {
                 self.last_stowed_look_scan = now;
                 self.sample_stowed_skin_look(player);
             }
-        } else if self.last_parts_scan <= 0.0 || (now - self.last_parts_scan) >= 2.5 {
-            self.refresh_stowed_parts(player, now);
-            // Force re-apply for any stowed side so late-streamed mechanism/edge/skin parts get hidden immediately.
-            for side in 0..2 {
-                if self.sleeves_visible[side] == Some(true) {
-                    self.sleeves_visible[side] = None;
-                }
-            }
         }
+        let stowed = [0, 1].map(|s| mantis_equipped && self.hands[s].progress <= 0.14);
         for side in 0..2 {
-            let want_stowed = mantis_equipped && self.hands[side].progress <= 0.14;
-            if self.sleeves_visible[side] == Some(want_stowed) {
+            if self.sleeves_visible[side] == Some(stowed[side]) {
                 continue;
             }
             // Exact `init.lua:241-280`: `pco_mantis_stowed_{left,right}` is authored with `isEnabled=1, chunkMask=0`;
             // drive it via `chunkMask` + V's sampled skin `meshAppearance` + `component_change_appearance`/`refresh_appearance`!
             let comp = self.stowed_sleeves[side].lock();
             if !comp.is_null() {
-                if want_stowed {
-                    let (look, mask) = self.stowed_look[side]
-                        .or(self.stowed_look[1 - side])
-                        .unwrap_or((CName::hashed("default").0, u64::MAX));
+                if stowed[side] {
+                    let (look, mask) = sleeve_look(self.stowed_look, side);
                     if let Some(f) = rt::field(&comp, "chunkMask") {
                         unsafe { *(f.ptr as *mut u64) = mask };
                     }
@@ -645,30 +677,16 @@ impl DeployState {
                         let _ = crate::engine_objects::component_refresh_appearance(&comp);
                     }
                 } else {
-                    if let Some(f) = rt::field(&comp, "chunkMask") {
-                        unsafe { *(f.ptr as *mut u64) = 0 };
-                    }
-                    let _ = crate::engine_objects::component_refresh_appearance(&comp);
+                    set_chunks(&comp, 0);
                 }
             }
-            // Hide blade-edge meshes, open mechanism shells, thermal lights (`Toggle`), and deployed skin overlays (`chunkMask`) while stowed.
-            let show_deployed = !want_stowed;
-            for wh in &self.hidden_edge_parts[side] {
-                let c = wh.lock();
-                if !c.is_null() {
-                    rt::call(&c, "Toggle", &[A::B(show_deployed)]);
-                }
+            if !stowed[side] {
+                self.show_parts(side);
             }
-            for &(ref wh, saved_mask) in &self.hidden_skin_parts[side] {
-                let c = wh.lock();
-                if !c.is_null() {
-                    if let Some(f) = rt::field(&c, "chunkMask") {
-                        unsafe { *(f.ptr as *mut u64) = if show_deployed { saved_mask } else { 0 } };
-                    }
-                    let _ = crate::engine_objects::component_refresh_appearance(&c);
-                }
-            }
-            self.sleeves_visible[side] = Some(want_stowed);
+            self.sleeves_visible[side] = Some(stowed[side]);
+        }
+        if self.parts_watch.due(stowed, now) {
+            self.hide_stowed_parts(player, stowed);
         }
     }
 
@@ -1389,6 +1407,43 @@ fn toggle_kiroshi_scanner(player: &Handle) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_holstered_arm_meshes_are_known_by_their_paths() {
+        for (hand, known) in [("left", STOWED_MESHES_LEFT), ("right", STOWED_MESHES_RIGHT)] {
+            for body in ["ma", "wa"] {
+                let path = format!(
+                    "base\\characters\\cyberware\\player\\a0_003__mantisblade\\entities\\meshes\\a0_003_{body}__mantisblade_holstered_{hand}.mesh"
+                );
+                assert!(known.contains(&CName::hashed(&path).0), "{body} {hand}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_arm_shows_its_own_pieces_only() {
+        let default = CName::hashed("default").0;
+        assert_eq!(sleeve_look([None, None], 0), (default, 15));
+        assert_eq!(sleeve_look([None, None], 1), (default, 7));
+        assert_eq!(sleeve_look([Some((5, 3)), None], 0), (5, 3));
+        // the skin of the other arm, never its chunks
+        assert_eq!(sleeve_look([None, Some((5, 3))], 0), (5, 15));
+    }
+
+    #[test]
+    fn a_stowed_blade_is_looked_for_while_the_other_one_opens() {
+        let mut w = PartsWatch::default();
+        assert!(w.due([true, true], 10.0));
+        assert!(w.due([true, true], 10.01), "what comes a frame late is found at once");
+        assert!(w.due([true, true], 10.26));
+        assert!(!w.due([true, true], 10.30));
+        assert!(w.due([true, true], 10.37));
+        assert!(w.due([false, true], 10.38), "one blade opens");
+        assert!(w.due([false, true], 10.39));
+        assert!(!w.due([false, false], 10.40), "nothing left to hide");
+        assert!(!w.due([false, false], 20.0));
+        assert!(w.due([true, false], 20.01));
+    }
 
     #[test]
     fn flick_detector_matches_bp_sensitivity_curve() {

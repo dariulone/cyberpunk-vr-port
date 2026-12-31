@@ -12,11 +12,15 @@
 //! - Post-mortem Corpse Dismemberment (real CP2077 `LegLeft`/`LegRight`/`LeftForeArm`/`RightForeArm` slots,
 //!   axial-thrust rejection, per-corpse severed bitmask, retry queue).
 
+use super::blade_film::BladeFilm;
+use super::body_blow::{Arm, Crush};
+use super::corpse_cut::{self, is_across, is_slash, limb_within, longest_step, swing_velocity, touch_body, LimbCut, Pose, SeveredLimbs, Skeleton, Touch};
 use super::{
     closest_segments, cross3, dot3, len3, norm3, play_haptic, play_haptic_pattern, play_sound,
     raycast_group, raycast_preset, spawn_fx_oriented, spawn_fx_simple, sub3, v3_add, v3_mul,
     BladeGeom, Config, SurfaceFamily, TraceHit, WorldContact,
 };
+use crate::mechanics::blade::vfx;
 use crate::mechanics::lobby_rtti::{self as rt, Val, A};
 use crate::mechanics::menu_rt as r;
 use red4ext_abi::cname::CName;
@@ -119,9 +123,15 @@ const CLASH_RUB_SPEED: f32 = 0.65;
 const CLASH_COOLDOWN: f64 = 0.22;
 
 // Exact `impale.lua` 0.9.33 corpse dismemberment constants
-const CORPSE_SLASH_SPEED: f32 = 3.00;
-const CORPSE_CUT_RADIUS: f32 = 0.18;
 const CORPSE_COOLDOWN: f64 = 0.28;
+/// Blood a blade takes from a corpse it only touches.
+const TOUCH_STAIN: f32 = 0.28;
+/// The corpses near the player: how often they are looked for, how long one stays known once it has left the targeting
+/// system's list, how many at most, and how far from the blade its hips are when it is out of reach (m).
+const CORPSE_POLL: f64 = 0.25;
+const CORPSE_MEMORY: f64 = 90.0;
+const MOST_CORPSES: usize = 12;
+const CORPSE_REACH: f32 = 1.8;
 
 /// Active `world_only` destructible attack filters (`attack_ptr -> (target_eid, created_at)`).
 static WORLD_ATTACKS: Mutex<Option<HashMap<usize, (u64, f64)>>> = Mutex::new(None);
@@ -212,6 +222,14 @@ pub fn spawn_surface_wound(
             }
         }
         list.push_back(ActiveWound { npc_eid, handle: fx, ttl: WOUND_TTL_SECS });
+    }
+}
+
+/// An effect that would go on by itself, stopped after `runs` seconds.
+fn spawn_fx_for(path: &str, at: [f32; 3], normal: [f32; 3], runs: f32) {
+    let Some(handle) = spawn_fx_simple(path, at, normal) else { return };
+    if let Ok(mut list) = ACTIVE_WOUNDS.lock() {
+        list.push_back(ActiveWound { npc_eid: 0, handle, ttl: runs });
     }
 }
 
@@ -577,6 +595,25 @@ struct BloodTrail {
     side: usize,
 }
 
+/// A weapon's way against the dead between two frames.
+#[derive(Clone, Copy)]
+pub struct Swing {
+    pub arm: Arm,
+    /// 0 the left hand, 1 the right.
+    pub side: usize,
+    pub both_hands: bool,
+    pub blade: Pose,
+    pub old: Option<Pose>,
+    /// Its end's velocity, without the player's own movement.
+    pub vel: [f32; 3],
+    pub dt: f32,
+}
+impl Swing {
+    fn hands(&self) -> u8 {
+        if self.both_hands { 3 } else { 1 << self.side }
+    }
+}
+
 /// Per-frame context passed from `blade_protocol/mod.rs` to `EffectsState::tick` (`init.lua:4967-4990`).
 pub struct BloodTickCtx<'a> {
     pub raw_hands: [Option<[f32; 3]>; 2],
@@ -585,6 +622,7 @@ pub struct BloodTickCtx<'a> {
     pub physx_touch: [bool; 2],
     pub blocked: [bool; 2],
     pub katana_busy: [bool; 2],
+    pub two_handed: bool,
     pub near_npcs: &'a [[f32; 3]],
     pub element: &'a str,
 }
@@ -598,6 +636,7 @@ impl Default for BloodTickCtx<'static> {
             physx_touch: [false, false],
             blocked: [false, false],
             katana_busy: [false, false],
+            two_handed: false,
             near_npcs: &[],
             element: "physical",
         }
@@ -698,6 +737,8 @@ struct HandThermalBlood {
 /// (`pco_vr\katana\surface.ent`), matching `katana.lua:449-672`.
 struct BladeSurfaceOverlay {
     owner_eid: u64,
+    owner: WeakHandle,
+    film: BladeFilm,
     spawn_id: Option<u64>,
     entity: WeakHandle,
     created_at: f64,
@@ -714,6 +755,8 @@ impl Default for BladeSurfaceOverlay {
     fn default() -> Self {
         Self {
             owner_eid: 0,
+            owner: WeakHandle::null(),
+            film: BladeFilm::default(),
             spawn_id: None,
             entity: WeakHandle::null(),
             created_at: 0.0,
@@ -730,6 +773,17 @@ impl Default for BladeSurfaceOverlay {
 
 impl BladeSurfaceOverlay {
     fn drop_entity(&mut self) {
+        let ent = self.entity.lock();
+        if !ent.is_null() {
+            // The engine may delete it later: nothing of it shows until then.
+            let vis = crate::mechanics::lobby_spawn::find_comp(&ent, "pco_mantis_visual");
+            if let Some(f) = rt::field(&vis, "chunkMask") {
+                unsafe { *(f.ptr as *mut u64) = 0 };
+                let _ = crate::engine_objects::component_refresh_appearance(&vis);
+            }
+            self.film.detach(&ent);
+        }
+        self.film = BladeFilm::default();
         if let Some(id) = self.spawn_id.take() {
             crate::mechanics::lobby_spawn::delete(Some(id));
         }
@@ -743,6 +797,32 @@ impl BladeSurfaceOverlay {
         self.drop_entity();
         *self = Self::default();
     }
+
+    /// The film stays on its blade, in a hand or not.
+    fn follow(&mut self, now: f64) {
+        if self.spawn_id.is_none() {
+            return;
+        }
+        let mut ent = self.entity.lock();
+        if ent.is_null() {
+            ent = crate::mechanics::lobby_spawn::find_entity(self.spawn_id);
+            if ent.is_null() {
+                if (now - self.created_at) > 0.65 {
+                    self.drop_entity();
+                    self.next_finish = now + 0.55;
+                }
+                return;
+            }
+            self.entity = WeakHandle::from_handle(&ent);
+        }
+        let weapon = self.owner.lock();
+        if weapon.is_null() {
+            self.drop_entity();
+            return;
+        }
+        let reach = if self.asset.contains("knife") { 0.23 } else { 0.90 };
+        self.film.follow(&ent, &weapon, reach, now);
+    }
 }
 
 struct TimedFx {
@@ -752,6 +832,9 @@ struct TimedFx {
 
 struct CorpseDismRetry {
     npc: WeakHandle,
+    eid: u64,
+    part: usize,
+    name: &'static str,
     part_enum: f64,
     hit_pos: [f32; 3],
     baseline: i32,
@@ -772,7 +855,12 @@ pub struct EffectsState {
     slot_comp: WeakHandle,
     step_seq: u32,
     holster_store: HashMap<u64, (f32, f32, f32, u8, f64)>, // tdbid -> (heat, blood, wet, faces, saved_at)
-    corpse_severed: HashMap<u64, (u32, f64)>,              // npc_eid -> (part_mask, last_at)
+    corpse_severed: SeveredLimbs,
+    /// What blows have broken of each corpse, and when.
+    broken: HashMap<u64, (u8, f64)>,
+    corpses: Vec<(u64, WeakHandle, f64)>,                  // the corpses near the player: eid, body, last seen
+    corpse_poll_at: f64,
+    last_swing: [(f32, f64); 2],                         // each hand's weapon: its speed, and when
     recent_severs: HashMap<u64, f64>,                      // npc_eid -> last sever timestamp (14 s window)
     active_weapon_tdbid: u64,
     active_weapon_side: usize,
@@ -822,7 +910,11 @@ impl Default for EffectsState {
             slot_comp: WeakHandle::null(),
             step_seq: 0,
             holster_store: HashMap::new(),
-            corpse_severed: HashMap::new(),
+            corpse_severed: SeveredLimbs::default(),
+            broken: HashMap::new(),
+            corpses: Vec::new(),
+            corpse_poll_at: 0.0,
+            last_swing: [(0.0, 0.0); 2],
             recent_severs: HashMap::new(),
             active_weapon_tdbid: 0,
             active_weapon_side: 1,
@@ -1002,8 +1094,8 @@ impl EffectsState {
         let m_l = !self.cached_mantis_edges[0].lock().is_null();
         let m_r = !self.cached_mantis_edges[1].lock().is_null();
         format!(
-            "baked_katana={baked_ok} mantis_edges=({m_l},{m_r}) dyn_overlay(asset='{}',live={ent_ok},ready={},mask={:#x},fallback={})",
-            ov.asset, ov.finish_ready, ov.applied_mask, ov.use_fallback
+            "baked_katana={baked_ok} mantis_edges=({m_l},{m_r}) dyn_overlay(asset='{}',live={ent_ok},ready={},mask={:#x},fallback={},on={:?},gap_mm={:.1})",
+            ov.asset, ov.finish_ready, ov.applied_mask, ov.use_fallback, ov.film.carrier, ov.film.gap * 1000.0
         )
     }
 
@@ -1183,6 +1275,7 @@ impl EffectsState {
         now: f64,
     ) {
         self.sync_weapon_persistence(weapon, now);
+        self.katana_surface.follow(now);
         self.age_sparks(dt);
         self.tick_blood_decal_ttl(dt);
         self.tick_falling_drops(dt);
@@ -1193,6 +1286,9 @@ impl EffectsState {
         let heat_on = cfg.heat_enabled.load(Ordering::Relaxed);
         let blood_on = cfg.blood_enabled.load(Ordering::Relaxed);
         let corpse_on = cfg.corpse_dismember_enabled.load(Ordering::Relaxed);
+        if blades.iter().any(Option::is_some) {
+            self.poll_corpses(player, now);
+        }
 
         // 1. Exact `init.lua:4567-4656` Blade-to-Blade Clash & Sustained Rub (0.036 m enter / 0.052 m exit):
         // locomotion-invariant 3D relative velocity at exact contact points `(s, t)` projected into the two-blade plane.
@@ -1303,6 +1399,7 @@ impl EffectsState {
             let direct_heat_add = parry_heat[side];
 
             if let Some(blade) = blades[side] {
+                let swing = swing_velocity(blade.vel, body_delta, dt);
                 self.tb[side].last_was_sword = blade.is_katana || blade.is_knife;
                 let blocked_surface = blood_ctx.blocked[side]
                     || rub_grace
@@ -1328,26 +1425,9 @@ impl EffectsState {
                 if let Some(contact) = effective_contact.as_ref() {
                     if contact.is_flesh {
                         self.surface[side].reset_contact();
-                        // Corpse ragdoll impulse (`impact.lua`) + post-mortem dismemberment (`impale.lua`).
-                        let corpse_ent = contact.entity.lock();
-                        if !corpse_ent.is_null() && r::b(&corpse_ent, "IsDead", &[]) {
-                            let ceid = crate::mechanics::melee::entity_id(&corpse_ent);
-                            if ceid != 0 && blade.speed >= 1.4 {
-                                let _ = super::impact::hit_corpse(&corpse_ent, contact.pos, blade.vel, blade.speed);
-                            }
-                        }
-                        if corpse_on
-                            && !blade.is_knife
-                            && transverse_blade_speed(&blade) >= CORPSE_SLASH_SPEED
-                            && (now - self.surface[side].corpse_at) >= CORPSE_COOLDOWN
-                        {
-                            if self.try_corpse_dismember(player, side, &blade, contact, now) {
-                                self.surface[side].corpse_at = now;
-                                if blood_on {
-                                    self.add_flesh_blood(side, 0.80);
-                                }
-                                play_haptic(if side == 0 { 1 } else { 2 }, 0.72, 55.0);
-                            }
+                        let body = contact.entity.lock();
+                        if !body.is_null() && r::b(&body, "IsDead", &[]) {
+                            self.note_corpse(&body, now);
                         }
                     } else if scratch_on && !blocked_surface {
                         self.tick_world_surface(
@@ -1368,6 +1448,29 @@ impl EffectsState {
                     }
                 } else {
                     self.surface[side].reset_contact();
+                }
+
+                // Corpses against their own bones (`impale.lua`), on every frame of the swing whatever the blade's ray
+                // met first: it often enters by the trunk, the ground or another body, and the limb comes after. The
+                // ray also misses a body still falling, and meets one where it stood when it died.
+                let may_cut = corpse_on && !blade.is_knife && (now - self.surface[side].corpse_at) >= CORPSE_COOLDOWN;
+                let swung = Swing {
+                    arm: if blade.is_katana { Arm::Katana } else if blade.is_knife { Arm::Knife } else { Arm::Mantis },
+                    side,
+                    both_hands: blade.is_katana && blood_ctx.two_handed,
+                    blade: (blade.base, blade.tip),
+                    old: prev_blades[side].map(|p| (p.base, p.tip)),
+                    vel: swing,
+                    dt,
+                };
+                if self.swing_gathered(side, len3(swing), now) && !blood_ctx.blocked[side] {
+                    if self.strike_corpses(player, &swung, may_cut, corpse_on, blood_on, now) {
+                        self.surface[side].corpse_at = now;
+                        if blood_on {
+                            self.add_flesh_blood(side, 0.80);
+                        }
+                        play_haptic(if side == 0 { 1 } else { 2 }, 0.72, 55.0);
+                    }
                 }
 
                 // Exact `blade_heat.lua` warmup, nonlinear cooling, water quench, blood boil, smoke plume & glow light!
@@ -2864,6 +2967,7 @@ impl EffectsState {
             if self.katana_surface.owner_eid != wid {
                 self.katana_surface.reset();
                 self.katana_surface.owner_eid = wid;
+                self.katana_surface.owner = WeakHandle::from_handle(weapon);
                 self.cached_katana_eid = 0;
                 self.cached_katana_overlay = WeakHandle::null();
                 self.tb[side].last_stage_applied = -1;
@@ -2871,7 +2975,7 @@ impl EffectsState {
                 self.tb[side].last_faces_applied = 255;
             }
 
-            // Keep spawned independent surface overlay (knives & fallback katanas) locked to weapon world pose every frame.
+            // The independent overlay (knives & fallback katanas) is on the weapon: `BladeSurfaceOverlay::follow`.
             if self.katana_surface.spawn_id.is_some() {
                 if mask == 0 {
                     self.katana_surface.drop_entity();
@@ -2881,28 +2985,9 @@ impl EffectsState {
                     self.tb[side].last_faces_applied = faces;
                     return;
                 }
-                let mut ent = self.katana_surface.entity.lock();
+                let ent = self.katana_surface.entity.lock();
                 if ent.is_null() {
-                    ent = crate::mechanics::lobby_spawn::find_entity(self.katana_surface.spawn_id);
-                    if !ent.is_null() {
-                        self.katana_surface.entity = WeakHandle::from_handle(&ent);
-                    } else if (now - self.katana_surface.created_at) > 0.65 {
-                        self.katana_surface.drop_entity();
-                        self.katana_surface.next_finish = now + 0.55;
-                        return;
-                    } else {
-                        return;
-                    }
-                }
-                if let (Ok(wp), Ok(wq)) = (
-                    crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldPosition", &[]),
-                    crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldOrientation", &[]),
-                ) {
-                    let _ = crate::mechanics::lobby_spawn::set_world(
-                        &ent,
-                        [f64::from(wp[0]), f64::from(wp[1]), f64::from(wp[2])],
-                        [f64::from(wq[0]), f64::from(wq[1]), f64::from(wq[2]), f64::from(wq[3])],
-                    );
+                    return;
                 }
                 if self.katana_surface.applied_mask != mask && now >= self.katana_surface.next_finish {
                     let vis = rt::obj(&ent, "FindComponentByName", &[A::Name(CName::hashed("pco_mantis_visual").0)]);
@@ -3134,67 +3219,232 @@ impl EffectsState {
         }
     }
 
-    /// Post-mortem corpse dismemberment with real CP2077 `LegLeft`/`LegRight`/`LeftForeArm`/`RightForeArm` slots,
-    /// axial-thrust rejection (`|dot(dir, axis)| > 0.68`), per-corpse severed bitmask, and SFX!
-    fn try_corpse_dismember(
-        &mut self,
-        player: &Handle,
-        side: usize,
-        blade: &BladeGeom,
-        contact: &WorldContact,
-        now: f64,
-    ) -> bool {
-        let npc = contact.entity.lock();
-        if npc.is_null() || !r::is_a(&npc, "NPCPuppet") || !r::b(&npc, "IsDead", &[]) {
+    pub fn known_corpses(&self) -> Vec<(u64, WeakHandle)> {
+        self.corpses.iter().map(|(eid, body, _)| (*eid, body.clone())).collect()
+    }
+
+    /// A corpse near the player: its id, 0 without one.
+    fn note_corpse(&mut self, body: &Handle, now: f64) -> u64 {
+        let eid = crate::mechanics::melee::entity_id(body);
+        if eid == 0 {
+            return 0;
+        }
+        if let Some(known) = self.corpses.iter_mut().find(|c| c.0 == eid) {
+            known.2 = now;
+            return eid;
+        }
+        if self.corpses.len() >= MOST_CORPSES {
+            if let Some(oldest) = (0..self.corpses.len()).min_by(|&a, &b| self.corpses[a].2.total_cmp(&self.corpses[b].2)) {
+                self.corpses.swap_remove(oldest);
+            }
+        }
+        self.corpses.push((eid, WeakHandle::from_handle(body), now));
+        eid
+    }
+
+    fn poll_corpses(&mut self, player: &Handle, now: f64) {
+        if now - self.corpse_poll_at < CORPSE_POLL {
+            return;
+        }
+        self.corpse_poll_at = now;
+        for body in crate::mechanics::hand_collision::corpses_near(player, 3.5) {
+            self.note_corpse(&body, now);
+        }
+    }
+
+    /// Notes how fast this hand's weapon goes; false when it cannot have been swung so (`body_blow::gathered`).
+    fn swing_gathered(&mut self, side: usize, speed: f32, now: f64) -> bool {
+        let (before, at) = std::mem::replace(&mut self.last_swing[side], (speed, now));
+        super::body_blow::gathered(speed, if now - at <= 0.12 { before } else { 0.0 })
+    }
+
+    /// The dead in the way of a weapon the blade stages do not follow.
+    pub fn strike_the_dead(&mut self, player: &Handle, swings: &[Swing], cuts: bool, now: f64) {
+        self.poll_corpses(player, now);
+        let Some(side) = swings.first().map(|s| s.side) else { return };
+        if !self.swing_gathered(side, swings.iter().map(|s| len3(s.vel)).fold(0.0, f32::max), now) {
+            return;
+        }
+        for s in swings {
+            let may_cut = cuts && s.arm.takes_limbs() && now - self.surface[s.side].corpse_at >= CORPSE_COOLDOWN;
+            if self.strike_corpses(player, s, may_cut, cuts, false, now) {
+                self.surface[s.side].corpse_at = now;
+                play_haptic(s.hands(), 0.72, 55.0);
+            }
+        }
+    }
+
+    /// What a hard blow breaks for good: a head, the belly. True when it just did.
+    fn break_corpse(&mut self, player: &Handle, s: &Swing, eid: u64, npc: &Handle, met: &Touch, speed: f32, now: f64) -> bool {
+        // gameDismBodyPart: the head, the trunk.
+        const HEAD: f64 = 1.0;
+        const TRUNK: f64 = 8192.0;
+        let (part, wound, gone, step) = if met.head() {
+            match s.arm.crushes(speed, s.both_hands) {
+                Crush::No => return false,
+                Crush::Crushed => (HEAD, "HOLE", false, 1),
+                Crush::Burst => (HEAD, "COARSE", true, 3),
+            }
+        } else if met.trunk() && s.arm.opens_trunk(speed) {
+            (TRUNK, "HOLE", true, 4)
+        } else {
+            return false;
+        };
+        self.broken.retain(|_, b| now - b.1 < CORPSE_MEMORY);
+        let known = self.broken.entry(eid).or_insert((0, now));
+        if known.0 & step == step {
             return false;
         }
-        // Reject axial thrust (must slash transversely across limb, `|dot(velDir, axis)| <= 0.68`).
-        let axis = norm3(sub3(blade.tip, blade.base));
-        if len3(blade.vel) > 1e-4 && dot3(norm3(blade.vel), axis).abs() > 0.68 {
-            return false;
+        *known = (known.0 | step, now);
+        super::combat_guards::allow_cut(eid);
+        let at = [met.at[0], met.at[1], met.at[2], 1.0f32];
+        let wound_type = r::ev("gameDismWoundType", wound);
+        rt::static_call("DismembermentComponent", "RequestDismemberment", &[A::H(npc), A::N(part), A::N(wound_type), A::P(at.as_ptr().cast()), A::B(gone)]);
+        if step == 3 {
+            // Nothing is left to strike there.
+            self.corpse_severed.cut(eid, WeakHandle::from_handle(npc), 4);
         }
-        let dcomp = rt::obj(&npc, "GetDismembermentComponent", &[]);
+        play_sound(player, "w_melee_gore_blood_squish");
+        cvr_host::log!("[bp] a corpse's {} broken by {:?}: {wound}\n", if part == HEAD { "head" } else { "trunk" }, s.arm);
+        true
+    }
+
+    /// A weapon against a corpse, this frame: the push, and on a new blow the mark it leaves and what the hand gets
+    /// back (`body_blow`).
+    #[allow(clippy::too_many_arguments)]
+    fn blow_on_corpse(&mut self, player: &Handle, s: &Swing, eid: u64, npc: &Handle, met: &Touch, cut: bool, breaks: bool, blood_on: bool, now: f64) {
+        let (at, speed) = (met.at, len3(s.vel));
+        let stains = blood_on && s.arm.followed();
+        let Some(blow) = super::impact::corpse_blow(eid, s.side, now, s.vel, speed) else {
+            // `init.lua` stainCorpse: a blade only laid on the body.
+            if stains && speed < super::impact::MIN_HIT_SPEED && self.tb[s.side].blood < TOUCH_STAIN && vfx::is_flesh_npc(npc) {
+                self.raise_blood(s.side, TOUCH_STAIN);
+            }
+            return;
+        };
+        crate::mechanics::hand_collision::wake_corpse(eid);
+        let _ = super::impact::hit_corpse(npc, at, s.vel, blow.impulse(|v| s.arm.push(v, s.both_hands)));
+        if cut || (s.arm.edged() && !is_across(s.vel, s.blade)) {
+            return;
+        }
+        // (a blow breaks by its fastest, not by its first contact)
+        let flesh = vfx::is_flesh_npc(npc);
+        let broke = breaks && flesh && self.break_corpse(player, s, eid, npc, met, speed, now);
+        if !blow.fresh() {
+            return;
+        }
+        let feel = s.arm.feel(speed);
+        play_haptic(s.hands(), feel.shake.0, feel.shake.1);
+        let mut scars = 0;
+        if flesh {
+            let push = s.arm.push(speed, s.both_hands);
+            if s.arm == Arm::Saw {
+                play_sound(player, "w_melee_gore_blood_squish");
+            } else if s.arm.edged() {
+                if stains {
+                    self.add_flesh_blood(s.side, feel.stain);
+                }
+                cut_flesh(player, s.side, at, s.vel);
+            } else {
+                play_sound(player, "w_melee_blunt_hit_flesh_heavy");
+            }
+            if super::CFG.blood_enabled.load(Ordering::Relaxed) {
+                if let Some((path, runs)) = s.arm.spray(push) {
+                    spawn_fx_for(path, at, norm3(v3_mul(s.vel, -1.0)), runs);
+                }
+                if !(broke && met.head()) {
+                    let limb = !met.trunk();
+                    scars = crate::mechanics::blade::scar_the_dead(npc, met.skin, at, sub3(s.blade.1, s.blade.0), s.vel, s.arm.scar(speed, limb), limb);
+                }
+            }
+        } else if s.arm.edged() {
+            vfx::emit_mechanical_spark(Some(player), at, v3_mul(s.vel, -1.0), speed >= 2.5);
+        } else {
+            play_sound(player, "w_melee_blunt_impact_metal");
+        }
+        if feel.brake > 0.0 {
+            use cvr_rig::vrik::blade_pose::{configure_constraint, ConstraintMode};
+            configure_constraint(s.side as i32, ConstraintMode::ImpactDrag, None, norm3(s.vel), feel.brake);
+        }
+        cvr_host::log!("[bp] a corpse struck: {:?}, hand {}, {speed:.1} m/s, flesh {flesh}, on {}, marks {scars}\n", s.arm, s.side, met.skin[0]);
+    }
+
+    /// The corpses in reach the weapon meets on its way: each feels the blow once, and a slash that `may_cut` takes
+    /// off the limb it goes through. True when one was cut.
+    fn strike_corpses(&mut self, player: &Handle, s: &Swing, may_cut: bool, breaks: bool, blood_on: bool, now: f64) -> bool {
+        let Swing { side, blade, old, vel: swing, .. } = *s;
+        let longest = longest_step(s.dt);
+        self.corpses.retain(|c| now - c.2 < CORPSE_MEMORY && !c.1.lock().is_null());
+        self.corpse_severed.forget_gone(|_, body| !body.lock().is_null());
+        let severed = &self.corpse_severed;
+        let met: Vec<(u64, Handle, Skeleton, u32, Touch)> = self
+            .corpses
+            .iter()
+            .filter_map(|(eid, body, _)| {
+                let npc = body.lock();
+                let skel = corpse_skeleton(&npc, blade)?;
+                let gone = severed.mask(*eid);
+                let touch = touch_body(&skel, old, blade, gone, longest, s.arm.girth())?;
+                Some((*eid, npc, skel, gone, touch))
+            })
+            .collect();
+        let slash = may_cut && is_slash(swing, blade);
+        let mut cut_one = false;
+        for (eid, npc, skel, gone, mut touch) in met {
+            if len3(swing) >= super::impact::MIN_HIT_SPEED && wall_between(blade.0, touch.at) {
+                continue;
+            }
+            // The game's own blow on this person, not over yet: it may be the one that killed.
+            if !s.arm.followed() && crate::mechanics::melee::has_recent_attack_for(eid, now, 0.30) {
+                super::impact::note_overlap(eid, side, now);
+                continue;
+            }
+            let mut cut_here = false;
+            // The blow that killed this person is not a cut of the corpse too.
+            if slash && !cut_one && !super::impact::spent(eid, side, now) {
+                let cut = limb_within(&skel, old, blade, gone, longest).filter(|c| !wall_between(blade.0, c.at));
+                if let Some(cut) = cut.filter(|c| self.sever(player, side, eid, &npc, c, swing, now)) {
+                    touch.at = cut.at;
+                    (cut_here, cut_one) = (true, true);
+                }
+            }
+            self.blow_on_corpse(player, s, eid, &npc, &touch, cut_here, breaks, blood_on, now);
+        }
+        cut_one
+    }
+
+    /// Ask the game to take this limb off the corpse.
+    #[allow(clippy::too_many_arguments)]
+    fn sever(&mut self, player: &Handle, side: usize, eid: u64, npc: &Handle, cut: &LimbCut, swing: [f32; 3], now: f64) -> bool {
+        let dcomp = rt::obj(npc, "GetDismembermentComponent", &[]);
         if dcomp.is_null() {
             return false;
         }
         let baseline = dismembered_count(&dcomp);
-        let eid = crate::mechanics::melee::entity_id(&npc);
-        self.corpse_severed.retain(|_, &mut (_, t)| now - t < 60.0);
+        self.corpse_severed.cut(eid, WeakHandle::from_handle(npc), cut.part);
         self.recent_severs.retain(|_, &mut t| now - t < 14.0);
-        let severed_mask = self.corpse_severed.get(&eid).map_or(0, |&(m, _)| m);
-        let Some((part_idx, part_name)) = closest_corpse_body_part(&npc, contact.pos, severed_mask) else {
-            return false;
-        };
-        let bit = 1u32 << part_idx;
-        let entry = self.corpse_severed.entry(eid).or_insert((0, now));
-        entry.0 |= bit;
-        entry.1 = now;
         self.recent_severs.insert(eid, now);
 
-        let part_enum = r::ev("gameDismBodyPart", part_name);
-        let wound_clean = r::ev("gameDismWoundType", "CLEAN");
-        let hp4 = [contact.pos[0], contact.pos[1], contact.pos[2], 1.0f32];
+        let part_enum = r::ev("gameDismBodyPart", cut.name);
+        let wound = r::ev("gameDismWoundType", corpse_cut::wound(0).unwrap_or("CLEAN"));
+        let hp4 = [cut.at[0], cut.at[1], cut.at[2], 1.0f32];
         super::combat_guards::allow_cut(eid);
         rt::static_call(
             "DismembermentComponent",
             "RequestDismemberment",
-            &[A::H(&npc), A::N(part_enum), A::N(wound_clean), A::P(hp4.as_ptr().cast()), A::B(true)],
+            &[A::H(npc), A::N(part_enum), A::N(wound), A::P(hp4.as_ptr().cast()), A::B(super::corpse_cut::critical(cut.part))],
         );
-        // Blood spray FX at sever point (`impale.lua:314`).
-        let spray_fx = if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_flick.effect") {
-            "pco_vr\\mantis\\pco_mantis_blood_flick.effect"
-        } else {
-            "base\\fx\\characters\\_damage\\impacts\\flesh\\imp_flesh_blades_01.effect"
-        };
-        let _ = spawn_fx_simple(spray_fx, contact.pos, contact.normal);
-        play_sound(player, if side == 0 { "w_cyb_finisher_mantis01_hit_L" } else { "w_cyb_finisher_mantis01_hit_R" });
+        cut_flesh(player, side, cut.at, swing);
         self.corpse_dismember_count += 1;
         self.corpse_retries.push(CorpseDismRetry {
-            npc: WeakHandle::from_handle(&npc),
+            npc: WeakHandle::from_handle(npc),
+            eid,
+            part: cut.part,
+            name: cut.name,
             part_enum,
-            hit_pos: contact.pos,
+            hit_pos: cut.at,
             baseline,
-            tries: 0,
+            tries: 1,
             due_at: now + 0.06,
         });
         true
@@ -3208,30 +3458,39 @@ impl EffectsState {
                 continue;
             }
             let npc = self.corpse_retries[i].npc.lock();
-            if npc.is_null() || !r::b(&npc, "IsDead", &[]) {
+            // (a body the game has just taken away has no limb count left to read)
+            if npc.is_null() || !r::b(&npc, "IsAttached", &[]) || !r::b(&npc, "IsDead", &[]) {
                 self.corpse_retries.swap_remove(i);
                 continue;
             }
             let dcomp = rt::obj(&npc, "GetDismembermentComponent", &[]);
             if dcomp.is_null() || dismembered_count(&dcomp) > self.corpse_retries[i].baseline {
-                self.corpse_retries.swap_remove(i);
+                let done = self.corpse_retries.swap_remove(i);
+                cvr_host::log!("[bp] a corpse's {} cut, asked {} time(s)\n", done.name, done.tries);
                 continue;
             }
             let hp = self.corpse_retries[i].hit_pos;
             let hp4 = [hp[0], hp[1], hp[2], 1.0f32];
-            if self.corpse_retries[i].tries < 2 {
+            if let Some(wound) = corpse_cut::wound(self.corpse_retries[i].tries) {
                 self.corpse_retries[i].tries += 1;
                 self.corpse_retries[i].due_at = now + 0.06;
-                let clean = r::ev("gameDismWoundType", "CLEAN");
+                let wound = r::ev("gameDismWoundType", wound);
                 rt::static_call(
                     "DismembermentComponent",
                     "RequestDismemberment",
-                    &[A::H(&npc), A::N(self.corpse_retries[i].part_enum), A::N(clean), A::P(hp4.as_ptr().cast()), A::B(true)],
+                    &[
+                        A::H(&npc),
+                        A::N(self.corpse_retries[i].part_enum),
+                        A::N(wound),
+                        A::P(hp4.as_ptr().cast()),
+                        A::B(super::corpse_cut::critical(self.corpse_retries[i].part)),
+                    ],
                 );
                 i += 1;
             } else {
-                // 0.9.33 (`world_combat.reds:43-47`): abandon cleanly after 2 failed CLEAN retries (never HOLE).
-                self.corpse_retries.swap_remove(i);
+                let given_up = self.corpse_retries.swap_remove(i);
+                cvr_host::log!("[bp] a corpse's {} not cut: the game refused {} times\n", given_up.name, given_up.tries);
+                self.corpse_severed.refused(given_up.eid, given_up.part);
             }
         }
     }
@@ -3348,18 +3607,6 @@ pub fn blade_finish_chunk_mask(blood: f32, heat_stage: i32, faces: u8, is_knife:
         mask |= 1u64 << (2 + (heat_stage.clamp(1, 8) as u32));
     }
     mask
-}
-
-/// 1:1 `impale.lua:296-298` transverse slash speed (`across = speed * sqrt(max(0, 1 - along^2))`).
-#[inline]
-pub fn transverse_blade_speed(blade: &BladeGeom) -> f32 {
-    let spd = len3(blade.vel);
-    if spd <= 1e-4 {
-        return 0.0;
-    }
-    let axis = norm3(sub3(blade.tip, blade.base));
-    let along = dot3(v3_mul(blade.vel, 1.0 / spd), axis);
-    spd * (1.0 - along * along).max(0.0).sqrt()
 }
 
 fn clear_falling_drop(drop: FallingDrop) {
@@ -4128,55 +4375,56 @@ fn spawn_fx_surface(path: &str, pos: [f32; 3], normal: [f32; 3], roll_rad: f32) 
     super::spawn_fx_quat(path, pos, q)
 }
 
-/// Pure candidate scoring (`impale.lua:89, 95`): skips already-severed `part_idx` bits and SUBTRACTS `bias`
-/// so Head (`0.03`) and Arms (`0.02`) are preferred over nearby torso/forearm slots.
-fn pick_corpse_body_part_from_positions(
-    hit_pos: [f32; 3],
-    candidates: &[(usize, &'static str, f32, [f32; 3])],
-    severed_mask: u32,
-) -> Option<(usize, &'static str)> {
-    let mut best: Option<(usize, &'static str, f32)> = None;
-    for &(idx, part_name, bias, pos) in candidates {
-        if (severed_mask & (1u32 << idx)) != 0 {
-            continue;
-        }
-        let d = len3(sub3(hit_pos, pos));
-        if d <= CORPSE_CUT_RADIUS {
-            let score = d - bias;
-            if best.is_none_or(|(_, _, bs)| score < bs) {
-                best = Some((idx, part_name, score));
-            }
-        }
-    }
-    best.map(|(idx, name, _)| (idx, name))
+/// Blood where a blade goes through flesh (`impale.lua:314`), and its sound.
+fn cut_flesh(player: &Handle, side: usize, at: [f32; 3], swing: [f32; 3]) {
+    let spray = if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_flick.effect") {
+        "pco_vr\\mantis\\pco_mantis_blood_flick.effect"
+    } else {
+        "base\\fx\\characters\\_damage\\impacts\\flesh\\imp_flesh_blades_01.effect"
+    };
+    let _ = spawn_fx_simple(spray, at, norm3(v3_mul(swing, -1.0)));
+    play_sound(player, if side == 0 { "w_cyb_finisher_mantis01_hit_L" } else { "w_cyb_finisher_mantis01_hit_R" });
 }
 
-/// 0.9.33 (`impale.lua:19, 86-96, 270`, `world_combat.reds:57`): limbs & head ONLY (`0..=4`, NO `BODY`),
-/// strict `CUT_RADIUS = 0.18 m`, skips already-severed parts, subtracts anatomical bias (`Head -0.03`, `Arm -0.02`).
-fn closest_corpse_body_part(npc: &Handle, hit_pos: [f32; 3], severed_mask: u32) -> Option<(usize, &'static str)> {
-    let mut slots = rt::obj(npc, "GetSlotComponent", &[]);
-    if slots.is_null() {
-        slots = rt::obj(npc, "FindComponentByName", &[A::Name(CName::hashed("Slots").0)]);
+/// A corpse's bones, while the game still has it and it is in the blade's reach.
+fn corpse_skeleton(npc: &Handle, blade: Pose) -> Option<Skeleton> {
+    if npc.is_null() || !r::b(npc, "IsAttached", &[]) || !r::b(npc, "IsDead", &[]) {
+        return None;
     }
+    let slots = bone_slots(npc);
+    if slots.is_null() || bone_at(&slots, "Hips").is_some_and(|hips| closest_segments(blade.0, blade.1, hips, hips).0 > CORPSE_REACH) {
+        return None;
+    }
+    Some(corpse_cut::BONES.map(|name| bone_at(&slots, name)))
+}
+
+/// The component that knows where the bones are. A corpse may only have it under its name.
+pub fn bone_slots(npc: &Handle) -> Handle {
+    let slots = rt::obj(npc, "GetSlotComponent", &[]);
+    if slots.is_null() { rt::obj(npc, "FindComponentByName", &[A::Name(CName::hashed("Slots").0)]) } else { slots }
+}
+fn bone_at(slots: &Handle, name: &str) -> Option<[f32; 3]> {
+    crate::blade_natives::slot_frame(slots.instance, CName::hashed(name).0).map(|f| f.position())
+}
+
+/// The bones of someone, alive or dead, and the component they come from.
+pub fn bones(npc: &Handle) -> Option<(Handle, Skeleton)> {
+    let slots = bone_slots(npc);
     if slots.is_null() {
         return None;
     }
-    const CANDIDATES: [(&str, usize, &str, f32); 7] = [
-        ("Head", 4, "HEAD", 0.03),
-        ("LeftArm", 0, "LEFT_ARM", 0.02),
-        ("LeftForeArm", 0, "LEFT_ARM", 0.00),
-        ("RightArm", 1, "RIGHT_ARM", 0.02),
-        ("RightForeArm", 1, "RIGHT_ARM", 0.00),
-        ("LegLeft", 2, "LEFT_LEG", 0.00),
-        ("LegRight", 3, "RIGHT_LEG", 0.00),
-    ];
-    let mut live: Vec<(usize, &'static str, f32, [f32; 3])> = Vec::with_capacity(7);
-    for (slot_name, idx, part_name, bias) in CANDIDATES {
-        if let Some(frame) = crate::blade_natives::slot_frame(slots.instance, CName::hashed(slot_name).0) {
-            live.push((idx, part_name, bias, frame.position()));
-        }
-    }
-    pick_corpse_body_part_from_positions(hit_pos, &live, severed_mask)
+    let body = corpse_cut::BONES.map(|name| bone_at(&slots, name));
+    Some((slots, body))
+}
+
+/// A wall or the ground stands between these two points.
+pub fn wall_between(from: [f32; 3], to: [f32; 3]) -> bool {
+    let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
+    !sq.is_null()
+        && ["Static", "Terrain"].iter().any(|group| {
+            let mut tr = TraceHit::default();
+            raycast_group(&sq, from, to, group, true, false, &mut tr) && !tr.is_flesh
+        })
 }
 
 /// Exact `world_combat.reds:141-201`: queries TweakDB `VehicleDestruction_Record` wheels first (4/6-wheelers & bikes),
@@ -4344,24 +4592,6 @@ mod tests {
         assert_eq!(blade_finish_chunk_mask(0.80, 0, 1, true), 4 * 1);
         assert_eq!(blade_finish_chunk_mask(0.80, 0, 2, true), 4 * 8);
         assert_eq!(blade_finish_chunk_mask(0.40, 3, 3, false), (1 << 1) | (1 << 5));
-    }
-
-    #[test]
-    fn corpse_dismember_prefers_head_bias_and_skips_already_severed() {
-        let cands = [
-            (4usize, "HEAD", 0.03f32, [0.0, 0.0, 0.11]),
-            (0usize, "LEFT_ARM", 0.02f32, [0.0, 0.0, 0.10]),
-        ];
-        // Head is 0.01 m farther (0.11 vs 0.10), but bias 0.03 gives score 0.08 == LEFT_ARM (0.10 - 0.02 = 0.08);
-        // with Head at 0.105 (score 0.075 < 0.080), Head MUST win!
-        let cands2 = [
-            (4usize, "HEAD", 0.03f32, [0.0, 0.0, 0.105]),
-            (0usize, "LEFT_ARM", 0.02f32, [0.0, 0.0, 0.100]),
-        ];
-        assert_eq!(pick_corpse_body_part_from_positions([0.0, 0.0, 0.0], &cands2, 0), Some((4, "HEAD")));
-        // Once Head (bit 4) is already severed, LEFT_ARM must still be selectable!
-        assert_eq!(pick_corpse_body_part_from_positions([0.0, 0.0, 0.0], &cands2, 1 << 4), Some((0, "LEFT_ARM")));
-        let _ = cands;
     }
 
     #[test]

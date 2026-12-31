@@ -191,6 +191,22 @@ pub fn configure_penetration(
     ok
 }
 
+/// The rail `configure_penetration` has just laid is that of a blade already in place: its handle wants the wrist there.
+pub fn seat_penetration(side: usize, wrist: [f32; 3], turn: [f32; 4]) {
+    if side < 2 {
+        let mut g = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+        g[side].seat_penetration(BpVec3::from_arr(wrist), BpQuat::from_arr(turn));
+    }
+}
+
+/// The blade turns with a body about its wound: `BladeConstraint::carry_penetration`.
+pub fn carry_penetration(side: usize, entry: [f32; 3], turn: [f32; 4], loose: f32) {
+    if side < 2 {
+        let mut g = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+        g[side].carry_penetration(BpVec3::from_arr(entry), BpQuat::from_arr(turn), loose);
+    }
+}
+
 /// Read live penetration rail telemetry (`depth`, `slip_speed`, `tension`, `active`, `end`, `twist`, `pull`) on `side`.
 pub fn penetration_telemetry(side: usize) -> PenetrationTelemetry {
     if side >= 2 {
@@ -283,6 +299,14 @@ pub unsafe fn apply_constraint(
         *out_rot = qmul_xyzw(inv_body, rq.to_arr());
     }
     true
+}
+
+/// `apply_constraint` while the world is slowed: only for a blade that is in something.
+pub unsafe fn apply_constraint_slowed(side: i32, target: &mut [f32; 3], rot: &mut [f32; 4]) -> bool {
+    let holds = (0..=1).contains(&side)
+        && CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner())[side as usize].runs_in_slow_motion();
+    let (raw, raw_rot) = (*target, *rot);
+    holds && apply_constraint(side, raw, raw, raw_rot, target, rot)
 }
 
 /// Set a world-space Blade Protocol wall pin (`anchor - pin.offset + pin.correction`, `pin.rotation`).

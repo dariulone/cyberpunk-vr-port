@@ -3193,6 +3193,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         changed |= checkbox_int(c"Finisher physical resistance", &mut st.bpFinisherResistance);
         changed |= checkbox_int(c"Free-drop katana / knife in grip-hold mode", &mut st.bpDropKatana);
         tooltip_allow_disabled(c"When 'Hold the gun by the grip' is ON, releasing grip drops/balances katanas and knives physically.");
+        changed |= checkbox_int(c"Finishing combos (thrust with both arms)", &mut st.bpCombos);
+        tooltip_allow_disabled(c"Triggers released, thrust with both arms at an enemy who can be finished (Bladerunner perk): slow motion, free cuts and stabs, then the ending you choose.");
         ui::end_disabled();
         ui::rec_section_end();
     }

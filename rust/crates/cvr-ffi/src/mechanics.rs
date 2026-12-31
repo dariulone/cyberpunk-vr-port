@@ -557,7 +557,11 @@ pub(in crate::mechanics) fn is_lobby_active() -> bool {
 
 #[inline]
 pub(in crate::mechanics) fn weapon_in_left_hand() -> bool {
-    cvr_rig::vrik::cyberware_natives::weapon_in_left_hand()
+    // A katana passed from hand to hand stays in the armed hand's slot for the game.
+    blade_protocol::sword_hold::armed_left(
+        cvr_rig::vrik::cyberware_natives::weapon_in_left_hand(),
+        blade_protocol::sword_grip::carry(),
+    )
 }
 
 #[inline]

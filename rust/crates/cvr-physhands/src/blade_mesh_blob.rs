@@ -48,7 +48,11 @@ pub enum Mark {
     Slash = 1,
     Puncture = 2,
     Trail = 3,
+    /// A wound on the dead: its volume as it is, a line pointed at both ends.
+    Gash = 4,
 }
+/// The most marks one mesh keeps.
+pub const MOST_MARKS: usize = 36;
 /// One mark to make: its volume, the bone, the blade's sweep (four endpoints), the mark, the chunks visible when it
 /// was made, the capsule shell's depth, the palette entries of the bone's skin region.
 #[derive(Clone, Debug)]
@@ -447,11 +451,11 @@ fn chunk_ok(chunk: &ChunkInfo, layout: &Layout, h: &Header) -> bool {
     }
 }
 
-/// CutPrivateBlob: the marks cut into the blob (at most 12); None when the blob is not one it can change or no
+/// CutPrivateBlob: the marks cut into the blob (at most `MOST_MARKS`); None when the blob is not one it can change or no
 /// chunk overlapped (counts.no_overlap then).
 pub fn cut_private_blob(data: &[u8], h: &Header, chunks: &[ChunkInfo], bones: &[Matrix], edits: &[Edit], counts: &mut Counts) -> Option<Output> {
     const LIMIT: usize = 32 * 1024 * 1024;
-    if edits.is_empty() || edits.len() > 12 || data.len() > LIMIT {
+    if edits.is_empty() || edits.len() > MOST_MARKS || data.len() > LIMIT {
         return None;
     }
     let (ibo, ibs, vbs) = (h.index_buffer_offset as usize, h.index_buffer_size as usize, h.vertex_buffer_size as usize);
@@ -474,6 +478,9 @@ pub fn cut_private_blob(data: &[u8], h: &Header, chunks: &[ChunkInfo], bones: &[
             }
             if edit.bone < 0 || edit.bone as usize >= bones.len() {
                 return None;
+            }
+            if edit.mark == Mark::Gash {
+                continue;
             }
             let bind = &bones[edit.bone as usize];
             let n = chunk.num_vertices as usize;
@@ -624,6 +631,8 @@ pub fn cut_private_blob(data: &[u8], h: &Header, chunks: &[ChunkInfo], bones: &[
                     projected.from[i] = stamp_hit.point[i] - half_length * tangent[i] / length;
                     projected.to[i] = stamp_hit.point[i] + half_length * tangent[i] / length;
                 }
+            } else if edit.mark == Mark::Gash {
+                // (the volume lies where the weapon went)
             } else if edit.swept {
                 if !resolve_sweep(&sample_sweep(&edit.rays), &nearest.fraction, &nearest.normal, &mut projected) {
                     continue;
@@ -682,7 +691,7 @@ pub fn cut_private_blob(data: &[u8], h: &Header, chunks: &[ChunkInfo], bones: &[
                     && if edit.mark == Mark::None {
                         subtract(&position, &volume, &mut pieces, None, false)
                     } else {
-                        mark_face(&position, &volume, !stamp, &mut pieces, &mut ink, edit.mark == Mark::Puncture)
+                        mark_face(&position, &volume, !stamp && edit.mark != Mark::Gash, &mut pieces, &mut ink, matches!(edit.mark, Mark::Puncture | Mark::Gash))
                     };
                 if !split {
                     next.extend_from_slice(&face);
@@ -844,6 +853,20 @@ mod tests {
     /// One chunk of one quad (two triangles) bound to bone 0: a slash across it splits faces and paints a chunk.
     #[test]
     fn slash_paints_a_quad() {
+        let cut = Cut { from: [-0.015, 0.0, 0.0], to: [0.015, 0.0, 0.0], normal: [0.0, 0.0, 1.0], half_width: 0.004, depth: 0.015, outside: 0.012 };
+        let rays = [[-0.01, 0.0, 0.05], [-0.01, 0.0, -0.05], [0.01, 0.0, 0.05], [0.01, 0.0, -0.05]];
+        paint_a_quad(cut, rays, Mark::Slash);
+    }
+    /// A wound on the dead goes where its volume is, with no ray to say so, and is as long as it is asked.
+    #[test]
+    fn a_gash_paints_a_quad_as_long_as_it_is() {
+        let gash = |half: f64| Cut { from: [-half, 0.0, 0.0], to: [half, 0.0, 0.0], normal: [0.0, 0.0, 1.0], half_width: 0.004, depth: 0.05, outside: 0.05 };
+        let (short, long) = (paint_a_quad(gash(0.02), [[0.0; 3]; 4], Mark::Gash), paint_a_quad(gash(0.08), [[0.0; 3]; 4], Mark::Gash));
+        assert!((short - 2.0 * 0.02 * 0.004).abs() < 2e-6, "a line pointed at both ends: {short}");
+        assert!((long / short - 4.0).abs() < 0.05, "{long} {short}");
+    }
+    /// The painted area, m2.
+    fn paint_a_quad(cut: Cut, rays: [Point; 4], mark: Mark) -> f64 {
         // stream 0: position Short4N (8), stream 1: indices UByte4 (4) + weights UByte4N (4)
         let elements = vec![
             Element { ty: PT_SHORT4N, usage: PS_POSITION, usage_index: 0, stream_index: 0, stream_type: ST_PER_VERTEX },
@@ -870,12 +893,11 @@ mod tests {
         // the quad spans 0.1 m: scale 0.1, so its corners are at +-0.1 in the bone's frame (identity)
         let h = Header { vertex_buffer_size: ibo, index_buffer_size: 12, index_buffer_offset: ibo, scale: [0.1, 0.1, 0.1, 0.0], offset: [0.0; 4] };
         let bind: Matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let cut = Cut { from: [-0.015, 0.0, 0.0], to: [0.015, 0.0, 0.0], normal: [0.0, 0.0, 1.0], half_width: 0.004, depth: 0.015, outside: 0.012 };
         let mut volume = Volume::default();
         assert!(make_volume(&cut, &mut volume));
         let mut region = [false; 256];
         region[0] = true;
-        let edit = Edit { volume, bone: 0, swept: true, rays: [[-0.01, 0.0, 0.05], [-0.01, 0.0, -0.05], [0.01, 0.0, 0.05], [0.01, 0.0, -0.05]], mark: Mark::Slash, visible_chunks: u64::MAX, shell_depth: 0.0, skin_region: region };
+        let edit = Edit { volume, bone: 0, swept: true, rays, mark, visible_chunks: u64::MAX, shell_depth: 0.0, skin_region: region };
         let mut counts = Counts::default();
         let out = cut_private_blob(&data, &h, &[chunk], &[bind], &[edit], &mut counts).expect("cut");
         assert_eq!(out.updates.len(), 1);
@@ -885,5 +907,15 @@ mod tests {
         assert!(counts.contact[2].abs() < 1e-3, "{:?}", counts.contact);
         assert_eq!(out.index_start % 1024, 0);
         assert_eq!(out.buffer.len() as u32, out.index_start + out.index_size);
+        let corner = |i: u32| {
+            let v = usize::from(rd16(&out.buffer, (out.index_start + u.ink_offset + 2 * i) as usize));
+            decode_point(&out.buffer, u.starts[0] as usize + 8 * v, &h, &bind)
+        };
+        (0..u.ink_count / 3)
+            .map(|t| {
+                let (a, b, c) = (corner(3 * t), corner(3 * t + 1), corner(3 * t + 2));
+                0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+            })
+            .sum()
     }
 }

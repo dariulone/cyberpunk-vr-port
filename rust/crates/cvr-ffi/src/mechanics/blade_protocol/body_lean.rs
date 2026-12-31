@@ -6,7 +6,7 @@
 //!   haptic (`0.24 / 32 ms`) & jaw finger-wrap (`cvr_rig::vrik::grasp::grasp_person`).
 //! - Cooperates cleanly with `blade/pierce.rs` (respects `npc_grip::side_active` and yields upper body during `wall_struggle`).
 
-use super::balance::{qinv, qnorm};
+use super::balance::{arc_quat, qinv, qnorm};
 use super::{dot3, len3, norm3, play_haptic, qrot, raycast_group, sub3, v3_add, v3_mul, TraceHit};
 use crate::mechanics::blade::pierce::PierceLeanSnapshot;
 use crate::mechanics::lobby_rtti::{self as rt, Val, A};
@@ -173,6 +173,13 @@ fn npc_weight_scale(npc: &Handle, boss: bool) -> f32 {
         s = s.min(0.5);
     }
     s
+}
+
+impl BodyLeanState {
+    /// How far a blade has bent this person, m.
+    pub fn leaned(&self, eid: u64) -> f32 {
+        self.pelvis.get(&eid).map_or(0.0, |p| super::len3(p.cur))
+    }
 }
 
 fn move_impaled_living(npc: &Handle, world_pos: [f32; 3], yaw_deg: f32) -> bool {
@@ -1253,13 +1260,7 @@ impl BodyLeanState {
                                     let an = len3(axis_raw);
                                     if an > 1e-4 {
                                         let a = [axis_raw[0] / an, axis_raw[1] / an, axis_raw[2] / an];
-                                        let q_cap = if a[2] > 0.9999 {
-                                            [0.0, 0.0, 0.0, 1.0]
-                                        } else if a[2] < -0.9999 {
-                                            [1.0, 0.0, 0.0, 0.0]
-                                        } else {
-                                            qnorm([-a[1], a[0], 0.0, 1.0 + a[2]]).unwrap_or([0.0, 0.0, 0.0, 1.0])
-                                        };
+                                        let q_cap = arc_quat([0.0, 0.0, 1.0], a, [1.0, 0.0, 0.0]);
                                         if cvr_rig::vrik::grasp::grasp_person_gap(
                                             hand,
                                             4,

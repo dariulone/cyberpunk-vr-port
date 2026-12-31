@@ -14,6 +14,7 @@
 //!   `Physical/Thermal/Electric/Chemical` item stats + speed scaling + friction heat bonus & Burning ignite.
 
 use super::deploy::FlickDetector;
+use super::gun_press::{GunPress, HeldGun};
 use super::{
     cross3, dot3, len3, norm3, play_haptic, play_sound, qmul, qrot, sub3, v3_add, v3_mul,
     BladeGeom, Config, HandWorldSnapshot,
@@ -36,7 +37,7 @@ const TWO_HAND_GUARD_M: f32 = 0.18;
 const FOREARM_FALLBACK_M: f32 = 0.265;
 const FOLD_ANGLE_RAD: f32 = 108.0 * std::f32::consts::PI / 180.0;
 const TRIGGER_PRESS_THRESH: f32 = 0.55;
-const TRIGGER_RELEASE_THRESH: f32 = 0.35;
+pub(super) const TRIGGER_RELEASE_THRESH: f32 = 0.35;
 const MAX_STROKE_HOLD_SECS: f32 = 0.85;
 
 /// Exact blade endpoints in `blade03_JNT` (`hybrid_visual.lua:50-57`).
@@ -229,7 +230,7 @@ impl MantisElement {
 }
 
 #[inline]
-fn qconj(q: [f32; 4]) -> [f32; 4] {
+pub(super) fn qconj(q: [f32; 4]) -> [f32; 4] {
     [-q[0], -q[1], -q[2], q[3]]
 }
 
@@ -460,6 +461,8 @@ pub struct HybridTickCtx<'a> {
     pub snap: &'a HandWorldSnapshot,
     pub raw_hands: [Option<[f32; 3]>; 2],
     pub triggers: [f32; 2],
+    /// The firearm in the other hand, read while the free hand's trigger is pulled.
+    pub gun: Option<HeldGun>,
     pub shared_162: f32,
     pub shared_165: f32,
     pub heat_f32: f32,
@@ -497,6 +500,7 @@ pub struct HybridState {
     rearm_wait: f32,
     lt_block_until: f64,
     reload_slot_live: bool,
+    gun_press: GunPress,
     two_hand_suppressed: bool,
     draw_cue: Option<usize>,
     pending_draw: bool,
@@ -534,6 +538,7 @@ impl Default for HybridState {
             rearm_wait: 0.0,
             lt_block_until: -10.0,
             reload_slot_live: false,
+            gun_press: GunPress::default(),
             two_hand_suppressed: false,
             draw_cue: None,
             pending_draw: false,
@@ -1212,6 +1217,14 @@ impl HybridState {
             [0.0; 3]
         };
 
+        // A pump, a slide or a magazine pulled by the free hand (`hybrid_visual.lua` 0.9.41) leaves the blade as it is.
+        let working_gun = self.gun_press.holds(
+            ctx.triggers[free_side],
+            ctx.raw_hands[free_side],
+            ctx.gun.as_ref(),
+            claimed_by_reload,
+            ctx.now,
+        );
         // Gesture recognition (hardened against two-hand rifle focus, busy hands, safe zones, and long trigger holds).
         let trigger_deploy_off = !ctx.cfg.trigger_deploy.load(Ordering::Relaxed);
         let suppress_input = trigger_deploy_off
@@ -1219,6 +1232,7 @@ impl HybridState {
             || ctx.hand_busy
             || (!self.open && (ctx.two_hand_active || ctx.weapons_forbidden))
             || claimed_by_reload
+            || working_gun
             || heal_busy
             || throwing
             || ctx.sword_dash_busy;

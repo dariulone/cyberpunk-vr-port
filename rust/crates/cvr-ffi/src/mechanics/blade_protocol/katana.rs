@@ -1,5 +1,6 @@
-//! 1:1 Rust port of Blade Protocol VR 0.9.33 (`d0aad66`) katana/knife runtime behaviors
-//! WITHOUT replacing the game's native 1H weapon grip or CyberpunkVRPort's native multi-point 2H grip (`two_hand.rs`):
+//! 1:1 Rust port of Blade Protocol VR 0.9.33 (`d0aad66`) katana/knife runtime behaviors:
+//! - `katana_drop.lua::second/slide/homeGrip/pass`: a katana is held where the hands are (`sword_hold.rs` decides,
+//!   `sword_grip.rs` applies). The native 2H grip (`two_hand.rs`) stays for the other weapons, and until ours is ready.
 //! - `katana.lua`: Knife trigger short-click reversal (`turn`) & `reversed_pose` (0.40 s palm-clearance arc
 //!   with `cvr_grasp_*` finger release during the flip + 0.24 / 24 ms haptic).
 //! - `katana_drop.lua` + `blade_balance.lua`:
@@ -12,13 +13,17 @@
 //!   - Native `holster.rs` copy-handoff bridge (`loose_item_key`, `loose_world_pose`, `handoff_visual_copy`,
 //!     `abort_visual_for_swap`, `hand_claims_grip`, `vetoes_stow`) using lock-free leaf atomics & leaf mutexes.
 
+use super::planted_blade::EmbeddedSurfaceBlade;
+use crate::mechanics::blade::pierce;
 use super::balance::{
     balance_brace, balance_contact, balance_land, balance_slow, balance_step, drop_step, finite3,
     handle_gap, qinv, qnlerp, qnorm, read_balance_pads, throw_of, BalanceContact, BalancePads,
-    BalancePart, DropShape, Pose, RigidBlade, KATANA_DROP_SHAPE, KNIFE_DROP_SHAPE, Q_ID,
+    BalancePart, BladeHold, DropShape, Pose, RigidBlade, KATANA_DROP_SHAPE, KNIFE_DROP_SHAPE, Q_ID,
 };
+use super::sword_grip::{self, GripFrame, GripOut, SwordGrip};
+use super::sword_hold::{aim_keeps_trigger, lead_opens, Opening};
 use super::{
-    len3, play_haptic, qmul, qrot, raycast_group, raycast_preset, sub3, v3_add, v3_mul, TraceHit,
+    len3, play_haptic, qmul, qrot, raycast_group, raycast_static, sub3, v3_add, v3_mul, TraceHit,
 };
 use crate::mechanics::gun_flight;
 use crate::mechanics::holster;
@@ -37,8 +42,6 @@ const SWORD_PALM: f32 = -0.055;
 // Exact `katana_drop.lua` constants
 const GRIP_ON: f32 = 0.60;
 const GRIP_OFF: f32 = 0.40;
-const GRIP_FREE: f32 = 0.15;
-const GRIP_SETTLE: f64 = 0.05;
 const HOLSTER_NEAR: f32 = 0.34;
 const HOLSTER_WAIT: f64 = 0.50;
 const DRAW_TIME: f64 = 2.0;
@@ -56,6 +59,8 @@ const MAX_FALL: f32 = 6.0;
 const SUPPORT_CHECK: f64 = 0.50;
 const MAX_FLIGHT: f64 = 6.0;
 const SEAT_TIME: f64 = 0.16;
+/// The hand goes to the handle of a blade that stays in a body (`BladeConstraint::SEAT_MS`), then has it, s.
+const REACH_TIME: f64 = 0.13;
 const ATTACH_TRIES: f64 = 0.35;
 const RETURN_WAIT: f64 = 2.0;
 
@@ -118,7 +123,7 @@ pub fn knife_owns_trigger() -> bool {
 
 #[inline]
 pub fn hand_claims_grip(side: usize) -> bool {
-    side < 2 && CLAIM_GRIP[side].load(Relaxed)
+    side < 2 && CLAIM_GRIP[side].load(Relaxed) || super::planted_blade::in_reach(side)
 }
 
 #[inline]
@@ -187,6 +192,13 @@ fn take_loose_real(ik: u64) -> Option<(Handle, ([f64; 3], [f64; 4]))> {
     })?;
     let fw = entry.1.lock();
     (!fw.is_null()).then_some((fw, entry.2))
+}
+
+fn item_key_of(weapon: &Handle) -> u64 {
+    if weapon.is_null() {
+        return 0;
+    }
+    crate::mechanics::belt::m::<[u64; 2]>(weapon, "GetItemID", &[]).ok().map_or(0, |id| holster::item_key(&id))
 }
 
 fn publish_loose_bridge(ik: u64, pose: Option<Pose>) {
@@ -265,6 +277,23 @@ pub fn from_body(point: [f32; 3], feet: [f32; 3], forward: [f32; 3]) -> Option<[
     Some([d[0] * fy - d[1] * fx, d[0] * fx + d[1] * fy, d[2]])
 }
 
+/// Where `point` is from V, for the log.
+fn from_player(player: &Handle, point: [f32; 3]) -> Option<[f32; 3]> {
+    let [px, py, pz, _]: [f32; 4] = crate::mechanics::belt::m(player, "GetWorldPosition", &[]).ok()?;
+    let [fx, fy, fz, _]: [f32; 4] = crate::mechanics::belt::m(player, "GetWorldForward", &[]).ok()?;
+    from_body(point, [px, py, pz], [fx, fy, fz])
+}
+
+/// Where the game keeps a knife that leaves the hand it armed: read on the knife (`now`) unless it is turned round, or
+/// was taken so. `before`: what was known until then.
+fn knife_home(reversed: bool, unturned: Option<Pose>, now: Pose, before: Pose) -> Pose {
+    match unturned {
+        None if !reversed => now,
+        Some(home) if reversed => home,
+        _ => before,
+    }
+}
+
 #[inline]
 fn over_handle(flat: f32, above: f32, margin: f32) -> bool {
     above >= 0.0 && above <= REACH_DOWN + margin && flat <= REACH + margin
@@ -274,14 +303,14 @@ fn over_handle(flat: f32, above: f32, margin: f32) -> bool {
 // Engine & Grasp helpers
 // ---------------------------------------------------------------------------
 
-fn read_world_pose(ent: &Handle) -> Option<Pose> {
+pub(super) fn read_world_pose(ent: &Handle) -> Option<Pose> {
     let (p, q) = gun_flight::world_pose(ent)?;
     let p3 = [p[0] as f32, p[1] as f32, p[2] as f32];
     let q4 = qnorm([q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32])?;
     finite3(p3).then_some(Pose { p: p3, q: q4 })
 }
 
-fn read_local_pose(weapon: &Handle) -> Option<Pose> {
+pub(super) fn read_local_pose(weapon: &Handle) -> Option<Pose> {
     let root = holster::root_of(weapon);
     if root.is_null() {
         return None;
@@ -293,7 +322,7 @@ fn read_local_pose(weapon: &Handle) -> Option<Pose> {
     finite3(p3).then_some(Pose { p: p3, q: q4 })
 }
 
-fn write_local_pose(weapon: &Handle, pose: Pose) -> bool {
+pub(super) fn write_local_pose(weapon: &Handle, pose: Pose) -> bool {
     let root = holster::root_of(weapon);
     if root.is_null() || !finite3(pose.p) {
         return false;
@@ -333,7 +362,7 @@ fn attach_hand(ent: &Handle, player: &Handle, side: usize) -> bool {
     gun_flight::attach_to_hand(ent, &slots, side)
 }
 
-fn raw_controller_world(side: usize) -> Option<[f32; 3]> {
+pub(super) fn raw_controller_world(side: usize) -> Option<[f32; 3]> {
     let v = unsafe { call_native::<[f32; 4]>("VRHandRawWorld", &[Value::Int32(side as i32)]) }?;
     if v[3] >= 0.5 && finite3([v[0], v[1], v[2]]) {
         Some([v[0], v[1], v[2]])
@@ -371,10 +400,35 @@ fn static_world_ray(sq: &Handle, a: [f32; 3], b: [f32; 3]) -> Option<([f32; 3], 
         return Some((tr.pos, tr.normal));
     }
     tr = TraceHit::default();
-    if raycast_preset(sq, a, b, "Bullet logic", false, &mut tr) && !tr.is_flesh {
+    // Static only: this preset also sees V's own body, which would carry the blade that has just left the hand.
+    if raycast_static(sq, a, b, "Bullet logic", &mut tr) && !tr.is_flesh {
         return Some((tr.pos, tr.normal));
     }
     None
+}
+
+/// What a falling blade lands on: the scenery, a car, furniture. Never a body nor a weapon.
+fn landing_ray(sq: &Handle, a: [f32; 3], b: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let fixed = static_world_ray(sq, a, b);
+    let near = fixed.map_or(b, |(p, _)| p);
+    super::surface_stab::solid_between(a, near).map(|h| (h.pos, h.normal)).or(fixed)
+}
+
+/// Whether we said the hand is empty: `gun_flight` says it for the guns, with the same flags.
+static HAND_FREED: AtomicBool = AtomicBool::new(false);
+
+/// Tell the rig that the hand let go of this blade: open fingers, no weapon in it. 0: nothing is out of the hand.
+pub(super) fn free_hand(blade: usize) {
+    use cvr_rig::vrik::xinput::{HAND_EMPTY, LOOSE_WEAPON_PTR, WEAPON_LOOSE};
+    if blade == 0 && !HAND_FREED.swap(false, Relaxed) {
+        return;
+    }
+    if blade != 0 {
+        HAND_FREED.store(true, Relaxed);
+    }
+    LOOSE_WEAPON_PTR.store(blade, Relaxed);
+    WEAPON_LOOSE.store(blade != 0, Relaxed);
+    HAND_EMPTY.store(blade != 0, Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +483,11 @@ enum LooseMode {
     Return,
 }
 
+/// The hand is free while its blade is in this state, `copy`: another weapon is in it by now.
+fn frees_hand(mode: LooseMode, copy: bool) -> bool {
+    !copy && mode != LooseMode::Seat
+}
+
 struct LooseState {
     weapon: WeakHandle,
     visual_copy: Option<Handle>,
@@ -454,6 +513,10 @@ struct LooseState {
     from_pose: Pose,
     target_pose: Pose,
     caught_gap: Option<f32>,
+    /// It is still in someone: the hand comes to it, until then.
+    reach_until: Option<f64>,
+    /// How the hand that took a katana holds it; nothing for the game's own place.
+    hold: Option<BladeHold>,
     taken: bool,
     returned: bool,
     handoff_left_hand: bool,
@@ -467,14 +530,14 @@ pub struct KatanaTickOut {
     pub suppress_blade: bool,
     /// Per-hand Chiburi busy bump (`seconds`).
     pub sword_busy_bump: [f64; 2],
-    /// Completed hand-to-hand pass `(from_side, to_side)` (unused when native grips are preserved).
-    pub blood_pass: Option<(usize, usize)>,
     /// True if loose blade is currently active (flying / resting / balancing / seating).
     pub loose_active: bool,
     /// If player released grip while stabbed into a surface (`surface_stab::can_leave`), requests planting into `planted_blade`.
     pub leave_surface: Option<(usize, Pose, [u64; 2], u64, DropShape, usize, Pose)>,
     /// Exact `init.lua:4982-4984` per-hand busy state for `blade_blood` / `blade_wipe` (kept even when blade stays active!).
     pub busy_for_blood: [bool; 2],
+    /// Hand whose trigger moves the grip along the katana: no charged leap with it.
+    pub trigger_reserved: Option<usize>,
 }
 
 /// Per-frame input context from `blade_protocol/mod.rs`.
@@ -493,7 +556,9 @@ pub struct KatanaTickCtx<'a> {
     pub climbing: bool,
     pub air_dive: bool,
     pub surface_stab_can_leave: [bool; 2],
+    /// The weapon in hand is planted somewhere; or another one is, and only one blade at a time can be out of hand.
     pub planted_embedded: bool,
+    pub other_planted: bool,
     pub hybrid_side: Option<usize>,
     pub dt: f32,
     pub now: f64,
@@ -517,6 +582,12 @@ pub struct KatanaState {
     aim_at: f64,
     turn: KnifeTurn,
     loose: Option<LooseState>,
+    grip: SwordGrip,
+    real: Option<WeakHandle>,
+    /// Entity put away while the other hand carried it: it would come back in that hand's slot.
+    stray: u64,
+    /// The katana moved in the hand: until then its blade is not a stroke.
+    quiet_until: f64,
     // Stats for `bp status`
     pub turn_count: u32,
     pub drop_count: u32,
@@ -544,6 +615,10 @@ impl Default for KatanaState {
             aim_at: -10.0,
             turn: KnifeTurn::default(),
             loose: None,
+            grip: SwordGrip::default(),
+            real: None,
+            stray: 0,
+            quiet_until: 0.0,
             turn_count: 0,
             drop_count: 0,
             balance_count: 0,
@@ -553,8 +628,25 @@ impl Default for KatanaState {
 }
 
 impl KatanaState {
+    pub fn two_handed(&self) -> bool {
+        self.grip.paired()
+    }
+
+    /// A blade in the other hand back into the slot the game put it in.
+    fn give_back(&self, player: &Handle, weapon: &Handle) {
+        if !player.is_null() && detach_slot(weapon) && attach_hand(weapon, player, self.home_side) {
+            let _ = write_local_pose(weapon, self.home);
+        }
+    }
+
     pub fn reset(&mut self) {
         self.clear_pad();
+        let fw = self.real.take().filter(|_| sword_grip::carry() >= 0 && self.loose.is_none()).map(|w| w.lock());
+        if let Some(fw) = fw.filter(|w| !w.is_null()) {
+            self.give_back(&crate::mechanics::belt::player(), &fw);
+        }
+        self.grip.let_go();
+        self.stray = 0;
         if let Some(s) = self.loose.take() {
             if let Some(copy) = s.visual_copy {
                 let _ = detach_slot(&copy);
@@ -585,6 +677,15 @@ impl KatanaState {
         clear_leaf_flags();
     }
 
+    /// The blade that is out of the hand, on its own or planted: 0 when the hand has it, or another weapon.
+    pub(super) fn out_of_hand(&self) -> usize {
+        match self.loose.as_ref() {
+            Some(l) if frees_hand(l.mode, l.visual_copy.is_some()) => l.weapon.lock().instance as usize,
+            Some(_) => 0,
+            None => super::planted_blade::embedded_real_ptr(),
+        }
+    }
+
     pub fn summary(&self) -> String {
         let mode = match self.loose.as_ref().map(|l| (l.mode, l.balance.is_some())) {
             Some((LooseMode::Fly, true)) => "balance",
@@ -594,6 +695,8 @@ impl KatanaState {
             Some((LooseMode::Return, _)) => "return",
             None if self.turn.at.is_some() => "turn",
             None if self.turn.reversed => "knife_rev",
+            None if self.grip.paired() => "two_hands",
+            None if self.grip.fitted() => "held",
             None => "native",
         };
         format!(
@@ -660,7 +763,7 @@ impl KatanaState {
 
     /// Keep a reversed knife's local pose intact against REDengine animations (never touches upright game grip).
     fn keep_reversed_knife(&self, weapon: &Handle) {
-        if self.loose.is_some() || !self.turn.reversed {
+        if self.loose.is_some() || !self.turn.reversed || self.grip.fitted() {
             return;
         }
         let Some(target) = self.turn.reversed_pose else { return };
@@ -780,6 +883,7 @@ impl KatanaState {
             } else {
                 self.turn.reversed_pose = Some(Pose { p, q });
             }
+            self.grip.knife_turned(side, Pose { p, q });
             play_haptic(if side == 0 { 1 } else { 2 }, 0.24, 24.0);
         }
         true
@@ -808,25 +912,58 @@ impl KatanaState {
         KNIFE_TURNING.store(false, Relaxed);
     }
 
-    /// Re-attach picked-up loose blade back into its native game slot and native `home` pose (no custom grip override).
+    /// Attach the blade to the hand that took it: at the place that hand measured, else at the game's own.
     fn settle_in(&mut self, player: &Handle, now: f64) -> bool {
+        let Some(target) = self.loose.as_ref().map(|s| self.seat_of(s)) else { return false };
         let Some(s) = self.loose.as_mut() else { return false };
         let fw = s.weapon.lock();
-        if fw.is_null() || !attach_hand(&fw, player, self.home_side) {
+        if fw.is_null() || !attach_hand(&fw, player, s.side) {
             return false;
         }
+        sword_grip::set_carry(s.side, self.home_side);
         let cur_lp = read_local_pose(&fw);
         s.seated_at = Some(now);
-        let target = self.home;
         s.target_pose = target;
         let usable = cur_lp.filter(|lp| len3(lp.p) <= 2.0);
         let mut from = usable.unwrap_or(target);
-        if s.caught_gap.is_some() {
+        if s.caught_gap.is_some() || s.reach_until.is_some() {
             let _ = write_local_pose(&fw, target);
             from = target;
         }
         s.from_pose = from;
         true
+    }
+
+    /// Its place in the slot of the hand that took it.
+    fn seat_of(&self, s: &LooseState) -> Pose {
+        match s.hold.as_ref() {
+            Some(h) if !s.shape.is_knife || h.follow_slot => sword_grip::seat(s.side, h),
+            Some(h) if h.reversed => reversed_pose(self.home, s.side, false),
+            _ => self.home,
+        }
+    }
+
+    /// How the hand that takes a loose blade holds it.
+    fn hold_of(&self, side: usize, knife: bool, blade: Pose) -> Option<BladeHold> {
+        if knife {
+            sword_grip::take_knife(side, self.home_side, self.home, blade)
+        } else {
+            sword_grip::take_loose(side, blade)
+        }
+    }
+
+    /// The blade, at `lp` in the slot of `side`, leaves the hand. `home` stays its place in the hand the game armed.
+    fn leave_hand(&mut self, side: usize, lp: Pose) {
+        if self.shape.is_knife && side == self.home_side {
+            self.home = knife_home(self.turn.reversed, self.turn.home, lp, self.home);
+        }
+        self.grip.let_go();
+        if self.turn.fingers {
+            clear_grasp(side);
+        }
+        self.turn = KnifeTurn::default();
+        KNIFE_TURNING.store(false, Relaxed);
+        self.side = self.home_side;
     }
 
     /// 1:1 `katana_drop.lua:916-971`: detach real melee weapon into `'fly'` or immediate palm/index `'balance'`.
@@ -844,15 +981,9 @@ impl KatanaState {
         if len3(lp.p) > 1.5 || !detach_slot(weapon) {
             return false;
         }
-        if !self.turn.reversed {
-            self.home = lp;
-            self.home_side = side;
-        } else if let Some(th) = self.turn.home {
-            self.home = th;
-            self.home_side = side;
-        }
+        self.leave_hand(side, lp);
         if !place_world_pose(weapon, wp) {
-            let _ = attach_hand(weapon, player, side);
+            let _ = attach_hand(weapon, player, self.home_side);
             let _ = write_local_pose(weapon, self.home);
             return false;
         }
@@ -866,9 +997,6 @@ impl KatanaState {
         }
         let measured_tip = pad.map(|p| p.tip);
         self.forget();
-        if self.turn.home.is_some() {
-            self.reset_knife_turn(weapon, side, true);
-        }
         let mut body = RigidBlade {
             c: v3_add(wp.p, qrot(wp.q, shape.center)),
             q: wp.q,
@@ -898,6 +1026,11 @@ impl KatanaState {
         record_loose_real(ik, weapon, self.home);
         publish_loose_bridge(ik, Some(wp));
         self.drop_count += 1;
+        cvr_host::log!(
+            "[blade_protocol] blade let go: hand {side}, {:.2?} from V (right, front, up), speed {v:.2?}, spin {w:.1?}, balanced {}\n",
+            from_player(player, wp.p).unwrap_or_default(),
+            balance.is_some()
+        );
         self.loose = Some(LooseState {
             weapon: WeakHandle::from_handle(weapon),
             visual_copy: None,
@@ -926,11 +1059,153 @@ impl KatanaState {
             from_pose: self.home,
             target_pose: self.home,
             caught_gap: None,
+            reach_until: None,
+            hold: None,
             taken: false,
             returned: false,
             handoff_left_hand: false,
             pickup_asked_at: None,
         });
+        true
+    }
+
+    /// A blade nobody carries any more, from where it was planted.
+    pub fn fall(&mut self, emb: EmbeddedSurfaceBlade, wp: Pose, now: f64) {
+        let shape = emb.shape;
+        (self.item_key, self.item_id, self.shape) = (emb.item_key, emb.item_id, shape);
+        (self.home, self.home_side, self.side) = (emb.home_local, emb.home_side, emb.home_side);
+        if emb.visual_copy.is_some() {
+            // Another weapon is in hand: it is measured again once this one is back.
+            self.weapon_eid = 0;
+        }
+        if emb.visual_copy.is_none() {
+            record_loose_real(emb.item_key, &emb.entity.lock(), self.home);
+        }
+        publish_loose_bridge(emb.item_key, Some(wp));
+        self.loose = Some(LooseState {
+            weapon: emb.entity,
+            visual_copy: emb.visual_copy,
+            item_id: emb.item_id,
+            item_key: emb.item_key,
+            side: emb.home_side,
+            owner: emb.home_side,
+            mode: LooseMode::Fly,
+            p: wp.p,
+            q: wp.q,
+            at: now,
+            since: now,
+            shape,
+            measured_tip: None,
+            body: RigidBlade {
+                c: v3_add(wp.p, qrot(wp.q, shape.center)),
+                q: wp.q,
+                v: [0.0; 3],
+                w: [0.0; 3],
+                shape,
+                touching: false,
+                floor: None,
+                standing: false,
+            },
+            balance: None,
+            ignore_palm: 0.0,
+            calm: None,
+            held_at: None,
+            struck_at: -1.0,
+            hands: Default::default(),
+            seated_at: None,
+            from_pose: self.home,
+            target_pose: self.home,
+            caught_gap: None,
+            reach_until: None,
+            hold: None,
+            taken: false,
+            returned: false,
+            handoff_left_hand: emb.handoff_left_hand,
+            pickup_asked_at: None,
+        });
+    }
+
+    /// `katana_drop.lua::seize`: `side` pulls out a blade that was left planted. `stays`: it is in someone, and slides
+    /// there again; the wrist then goes where this says.
+    pub fn seize(&mut self, player: &Handle, emb: EmbeddedSurfaceBlade, wp: Pose, side: usize, now: f64, stays: bool) -> Option<Pose> {
+        self.fall(emb, wp, now);
+        let hold = self.hold_of(side, self.shape.is_knife, wp);
+        if let Some(s) = self.loose.as_mut() {
+            s.side = if hold.is_some() { side } else { self.home_side };
+            (s.hold, s.mode, s.taken) = (hold, LooseMode::Seat, true);
+            s.reach_until = (stays && hold.is_some()).then_some(now + REACH_TIME);
+        }
+        let comes = self.loose.as_ref().filter(|s| s.reach_until.is_some());
+        if let Some(wrist) = comes.map(|s| sword_grip::wrist_for(s.side, wp, self.seat_of(s))) {
+            return Some(wrist);
+        }
+        let _ = self.settle_in(player, now);
+        None
+    }
+
+    /// `katana_drop.lua::pass`: `from` opens while the other hand already holds the katana, which stays where it is.
+    fn pass(&mut self, player: &Handle, weapon: &Handle, from: usize, now: f64) -> bool {
+        let to = 1 - from;
+        self.open = None;
+        let near = read_local_pose(weapon).is_some_and(|lp| len3(lp.p) <= 1.5);
+        let Some(wp) = read_world_pose(weapon).filter(|_| near) else { return false };
+        if !detach_slot(weapon) {
+            self.armed = false;
+            return false;
+        }
+        let _ = place_world_pose(weapon, wp);
+        let hold = self.grip.pass(from);
+        self.forget();
+        let ik = self.item_key;
+        record_loose_real(ik, weapon, self.home);
+        publish_loose_bridge(ik, Some(wp));
+        let shape = self.shape;
+        self.loose = Some(LooseState {
+            weapon: WeakHandle::from_handle(weapon),
+            visual_copy: None,
+            item_id: self.item_id,
+            item_key: ik,
+            side: if hold.is_some() { to } else { self.home_side },
+            owner: to,
+            mode: LooseMode::Seat,
+            p: wp.p,
+            q: wp.q,
+            at: now,
+            since: now,
+            shape,
+            measured_tip: None,
+            body: RigidBlade {
+                c: v3_add(wp.p, qrot(wp.q, shape.center)),
+                q: wp.q,
+                v: [0.0; 3],
+                w: [0.0; 3],
+                shape,
+                touching: false,
+                floor: None,
+                standing: false,
+            },
+            balance: None,
+            ignore_palm: 0.0,
+            calm: None,
+            held_at: None,
+            struck_at: -1.0,
+            hands: [
+                LooseHand { closed: true, ..Default::default() },
+                LooseHand { closed: true, ..Default::default() },
+            ],
+            seated_at: None,
+            from_pose: self.home,
+            target_pose: self.home,
+            caught_gap: None,
+            reach_until: None,
+            hold,
+            taken: true,
+            returned: false,
+            handoff_left_hand: false,
+            pickup_asked_at: None,
+        });
+        let _ = self.settle_in(player, now);
+        play_haptic(1 << to, 0.45, 35.0);
         true
     }
 
@@ -970,6 +1245,7 @@ impl KatanaState {
         };
         // Non-holster weapon swap (weapon wheel / hotkeys) while real weapon is loose: hand off to holster copy!
         if s.visual_copy.is_none() && s.item_key != 0 && cur_ik != s.item_key {
+            cvr_host::log!("[blade_protocol] loose blade {:x}: {cur_ik:x} is in hand now, its holster copy takes over\n", s.item_key);
             if let Some(copy_ent) = holster::handoff_copy_for(
                 s.item_key,
                 [f64::from(s.p[0]), f64::from(s.p[1]), f64::from(s.p[2])],
@@ -1078,6 +1354,8 @@ impl KatanaState {
                         return;
                     }
                     s.mode = LooseMode::Seat;
+                    s.side = self.home_side;
+                    s.hold = None;
                     s.since = ctx.now;
                     s.seated_at = None;
                 }
@@ -1090,6 +1368,14 @@ impl KatanaState {
             LooseMode::Seat => {
                 if s.visual_copy.is_some() {
                     publish_loose_bridge(0, None);
+                    return;
+                }
+                if s.seated_at.is_none() && s.reach_until.is_some_and(|until| ctx.now < until) {
+                    let _ = place_world_pose(&active_ent, Pose { p: s.p, q: s.q });
+                    publish_loose_bridge(s.item_key, Some(Pose { p: s.p, q: s.q }));
+                    self.loose = Some(s);
+                    out.suppress_blade = true;
+                    out.loose_active = true;
                     return;
                 }
                 if s.seated_at.is_none() {
@@ -1114,7 +1400,7 @@ impl KatanaState {
                     out.loose_active = true;
                     return;
                 }
-                let u = if s.caught_gap.is_some() {
+                let u = if s.caught_gap.is_some() || s.reach_until.is_some() {
                     1.0f32
                 } else {
                     (((ctx.now - s.seated_at.unwrap()) / SEAT_TIME) as f32).clamp(0.0, 1.0)
@@ -1133,8 +1419,13 @@ impl KatanaState {
                 if u >= 1.0 {
                     let _ = write_local_pose(&active_ent, to);
                     self.forget();
-                    self.side = self.home_side;
-                    self.armed = s.taken || s.hands[self.home_side].closed;
+                    self.side = s.side;
+                    self.armed = s.taken || s.hands[s.side].closed;
+                    if s.shape.is_knife && s.hold.is_some_and(|h| h.reversed) {
+                        self.turn.reversed = true;
+                        self.turn.reversed_pose = Some(to);
+                    }
+                    self.grip.take(s.hold.filter(|h| !s.shape.is_knife || h.follow_slot));
                     publish_loose_bridge(0, None);
                     return;
                 }
@@ -1169,7 +1460,7 @@ impl KatanaState {
                 }
                 if let Some(mut c) = s.balance {
                     let res = balance_step(&mut s.body, &mut c, pads, dt, |a, b| {
-                        static_world_ray(&sq, a, b).is_some()
+                        landing_ray(&sq, a, b).is_some()
                     });
                     match res {
                         Ok(()) => {
@@ -1192,7 +1483,7 @@ impl KatanaState {
                 }
                 while left > 1e-5 {
                     let h = left.min(1.0 / 72.0);
-                    let (hit, _, _) = drop_step(&mut s.body, h, |a, b| static_world_ray(&sq, a, b));
+                    let (hit, _, _) = drop_step(&mut s.body, h, |a, b| landing_ray(&sq, a, b));
                     if hit > hardest {
                         hardest = hit;
                     }
@@ -1225,6 +1516,11 @@ impl KatanaState {
                     && len3(s.body.w) < REST_SPIN;
                 s.calm = if calm { s.calm.or(Some(ctx.now)) } else { None };
                 if s.calm.is_some_and(|c0| (ctx.now - c0) >= REST_TIME) && s.body.floor.is_some() {
+                    cvr_host::log!(
+                        "[blade_protocol] blade at rest: {:.2?} from V (right, front, up) after {:.2} s\n",
+                        from_player(ctx.player, s.p).unwrap_or_default(),
+                        ctx.now - s.since
+                    );
                     s.mode = LooseMode::Rest;
                     s.since = ctx.now;
                 } else if s.balance.is_none() && (ctx.now - s.since) > MAX_FLIGHT {
@@ -1247,7 +1543,7 @@ impl KatanaState {
                     s.held_at = Some(ctx.now);
                     let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
                     let c = s.body.c;
-                    if static_world_ray(&sq, [c[0], c[1], c[2] + 0.05], [c[0], c[1], c[2] - 0.15]).is_none() {
+                    if landing_ray(&sq, [c[0], c[1], c[2] + 0.05], [c[0], c[1], c[2] - 0.15]).is_none() {
                         s.mode = LooseMode::Fly;
                         s.since = ctx.now;
                         s.calm = None;
@@ -1291,7 +1587,7 @@ impl KatanaState {
             }
         }
 
-        // Pickup & mid-air knife catch (returns weapon cleanly to native `home_side` game grip).
+        // Pickup & mid-air knife catch: the blade stays in the hand that took it.
         let grounded = s.mode == LooseMode::Rest
             || (s.mode == LooseMode::Fly && s.calm.is_some() && s.body.floor.is_some());
         let mut best: Option<(usize, f32, bool)> = None;
@@ -1345,6 +1641,10 @@ impl KatanaState {
             let claims = (h.pick_at.is_some() || !h.closed)
                 && (h.approach || h.gap.is_some_and(|g| g < CLAIM));
             CLAIM_GRIP[side].store(claims, Relaxed);
+            if claims {
+                // The fist closing on a blade by the kerb is not a hand holding on to the kerb.
+                cvr_rig::vrik::physhands::body::note_holster_grip(side);
+            }
             if reach
                 && (h.pressed || h.pick_at.is_some() || catch)
                 && best.is_none_or(|(_, bg, _)| gap < bg)
@@ -1353,6 +1653,16 @@ impl KatanaState {
             }
         }
 
+        let hold = best
+            .filter(|_| s.visual_copy.is_none())
+            .and_then(|(side, _, _)| self.hold_of(side, s.shape.is_knife, Pose { p: s.p, q: s.q }));
+        if let Some((side, _, _)) = best {
+            // Without a measure only the armed hand has a known place for the katana.
+            if hold.is_none() && side != self.home_side && !s.shape.is_knife && s.visual_copy.is_none() {
+                s.hands[side].pick_at = None;
+                best = None;
+            }
+        }
         if let Some((pick_side, gap, catch)) = best {
             if s.visual_copy.is_some() {
                 // Exact `planted_blade.lua:273`: re-grabbing a detached copy after weapon swap uses the
@@ -1375,7 +1685,8 @@ impl KatanaState {
                 REAL_WEAPON_LOOSE.store(false, Relaxed);
                 return;
             }
-            s.side = self.home_side;
+            s.side = if hold.is_some() { pick_side } else { self.home_side };
+            s.hold = hold;
             s.caught_gap = catch.then_some(gap);
             s.balance = None;
             s.mode = LooseMode::Seat;
@@ -1404,7 +1715,7 @@ impl KatanaState {
         out.busy_for_blood = [true, true];
     }
 
-    /// Main per-frame Katana & Knife controller (preserves native game 1H & `two_hand.rs` 2H grips!).
+    /// Main per-frame Katana & Knife controller.
     pub fn tick(&mut self, ctx: &KatanaTickCtx<'_>) -> KatanaTickOut {
         let mut out = KatanaTickOut::default();
         CLAIM_GRIP[0].store(false, Relaxed);
@@ -1413,18 +1724,30 @@ impl KatanaState {
         VETO_STOW[1].store(false, Relaxed);
 
         self.note_grips(ctx);
+        if let Some(s) = self.loose.as_ref().filter(|s| s.taken && s.mode == LooseMode::Seat && s.side < 2) {
+            CLAIM_GRIP[s.side].store(true, Relaxed);
+        }
 
         // 1. Active loose weapon (flying / balancing / resting / seating / returning).
         if self.loose.is_some() {
             KNIFE_OWNS_TRIGGER.store(false, Relaxed);
             sword_pair::set_two_hand_suppress(true);
             self.tick_loose(ctx, &mut out);
+            // A blade on the ground does not keep another one from cutting.
+            let other = |s: &LooseState| s.visual_copy.is_some() && item_key_of(ctx.weapon) != s.item_key;
+            if self.loose.as_ref().is_some_and(other) {
+                out.suppress_blade = false;
+                out.busy_for_blood = [false; 2];
+            }
             return out;
         }
 
-        // Always leave native `two_hand.rs` 100% active while any weapon is held in hand.
+        // The native two-hand grip serves every weapon but a blade we hold ourselves (`SwordGrip` says when).
         REAL_WEAPON_LOOSE.store(false, Relaxed);
-        sword_pair::set_two_hand_suppress(false);
+        let sword = ctx.is_katana && !ctx.is_knife && !ctx.weapon.is_null();
+        if !sword && !self.grip.fitted() || ctx.planted_embedded {
+            sword_pair::set_two_hand_suppress(false);
+        }
 
         // If the real weapon is currently left planted in a surface, suppress katana drop/spin/flip on it.
         if ctx.planted_embedded {
@@ -1438,6 +1761,9 @@ impl KatanaState {
             KNIFE_OWNS_TRIGGER.store(false, Relaxed);
             if self.weapon_eid != 0 {
                 self.forget();
+                self.stray = if sword_grip::carry() >= 0 { self.weapon_eid } else { 0 };
+                self.real = None;
+                self.grip.let_go();
                 self.turn = KnifeTurn::default();
                 self.weapon_eid = 0;
                 self.item_id = [0, 0];
@@ -1455,6 +1781,7 @@ impl KatanaState {
         };
         if self.weapon_eid != ctx.weapon_eid {
             self.forget();
+            self.grip.let_go();
             self.turn = KnifeTurn::default();
             self.weapon_eid = ctx.weapon_eid;
             self.side = ctx.native_side;
@@ -1463,7 +1790,14 @@ impl KatanaState {
             let raw_id = crate::mechanics::belt::m::<[u64; 2]>(ctx.weapon, "GetItemID", &[]).unwrap_or([0, 0]);
             self.item_id = raw_id;
             self.item_key = if raw_id != [0, 0] { holster::item_key(&raw_id) } else { 0 };
-            if let Some(lp) = read_local_pose(ctx.weapon) {
+            self.real = Some(WeakHandle::from_handle(ctx.weapon));
+            self.home = Pose::default();
+            if std::mem::take(&mut self.stray) == ctx.weapon_eid {
+                self.give_back(ctx.player, ctx.weapon);
+            }
+            if sword {
+                self.home = sword_grip::clean_root(ctx.weapon);
+            } else if let Some(lp) = read_local_pose(ctx.weapon) {
                 if len3(lp.p) <= 1.5 {
                     self.home = lp;
                 }
@@ -1485,6 +1819,39 @@ impl KatanaState {
         let locked = crate::mechanics::blade::pierce::is_pierce_or_lodged(side)
             || ctx.air_dive
             || ctx.shared_162 as i32 == side as i32;
+
+        let held = if sword || self.grip.fitted() {
+            let frame = GripFrame {
+                weapon: ctx.weapon,
+                side,
+                native: self.home_side,
+                now: ctx.now,
+                triggers: ctx.triggers,
+                grips: ctx.grips,
+                palms: [0, 1].map(|s| {
+                    (ctx.snap.valid && ctx.snap.hand_valid[s] && finite3(ctx.snap.hand_world_pos[s]))
+                        .then(|| ctx.snap.hand_world_pos[s])
+                }),
+                occupied,
+                locked,
+                owned: ctx.shared_162 as i32,
+            };
+            let held = if sword { self.grip.tick(&frame) } else { self.grip.tick_knife(&frame, self.turn.at.is_some()) };
+            for s in 0..2 {
+                CLAIM_GRIP[s].store(held.claims[s], Relaxed);
+                VETO_STOW[s].store(held.paired || s == side && side != self.home_side, Relaxed);
+            }
+            if held.moved {
+                self.stop_spin();
+                self.quiet_until = ctx.now + 0.08;
+            }
+            out.suppress_blade = ctx.now < self.quiet_until;
+            out.sword_busy_bump[side] = if held.lost { 0.55 } else if held.homed { 0.30 } else { 0.0 };
+            out.trigger_reserved = held.reserved.then_some(side);
+            held
+        } else {
+            GripOut::default()
+        };
 
         // Keep reversed knife pose intact if flipped (never touches katana or upright knife!).
         if ctx.is_knife {
@@ -1518,7 +1885,7 @@ impl KatanaState {
             };
             let turn_busy = native_2h
                 || ctx.climbing
-                || aiming_throw
+                || aim_keeps_trigger(aiming_throw, side, ctx.native_side)
                 || ctx.triggers[free] > 0.35
                 || (ctx.grips[side] < GRIP_OFF && cvr_settings::lc!(xrWeaponGripHold) != 0)
                 || crate::mechanics::blade::pierce::is_pierce_or_lodged(side)
@@ -1534,6 +1901,13 @@ impl KatanaState {
             }
         } else {
             KNIFE_OWNS_TRIGGER.store(false, Relaxed);
+        }
+
+        // In someone or in a wall, the blade stays there whichever hand opens, even next to its holster
+        // (`init.lua:7105-7110`).
+        let planted = ctx.surface_stab_can_leave[side] && !ctx.other_planted;
+        if planted {
+            VETO_STOW[side].store(true, Relaxed);
         }
 
         // 5. Watch grip trail, pre-release balance brace, and free-drop (hold-grip mode only).
@@ -1563,6 +1937,8 @@ impl KatanaState {
             }
             let block_pad = occupied
                 || locked
+                || held.paired
+                || held.moved
                 || self.turn.at.is_some()
                 || (ctx.now - self.aim_at) <= 0.05
                 || ctx.cloth_active[side]
@@ -1608,6 +1984,7 @@ impl KatanaState {
             }
             // Exact `init.lua:4982-4984`: report sword/knife busy to blood/wipe (turn, pad, trigger>=0.35, pierce, dive).
             out.busy_for_blood[side] = self.turn.at.is_some()
+                || held.paired
                 || self.pad.is_some()
                 || ctx.triggers[side] >= 0.35
                 || crate::mechanics::blade::pierce::is_pierce_or_lodged(side)
@@ -1618,7 +1995,6 @@ impl KatanaState {
                 && super::CFG.drop_katana.load(Relaxed);
             if hold_mode && self.armed && grip < GRIP_OFF && !native_2h {
                 let throwing_knife = ctx.is_knife
-                    && side == ctx.native_side
                     && (crate::mechanics::melee_throw::ready(ctx.player, ctx.weapon)
                         || crate::mechanics::melee_throw::pending(ctx.weapon)
                         || (ctx.now - self.aim_at) <= 0.25);
@@ -1635,8 +2011,19 @@ impl KatanaState {
                     }
                     let open_at = self.open.as_ref().unwrap().at;
                     let since = ctx.now - open_at;
-                    let settled = grip <= GRIP_FREE || since >= GRIP_SETTLE;
-                    if settled && !ctx.air_dive && !crate::mechanics::blade::pierce::is_pierce_or_lodged(side) {
+                    let in_body = pierce::in_hand_and_body(side);
+                    let stays = ctx.air_dive || !in_body && pierce::is_pierce_or_lodged(side);
+                    let opening = lead_opens(grip, since, held.paired, held.receiver);
+                    if opening == Opening::Held {
+                        self.open = None;
+                    } else if opening == Opening::Pass && !stays && !planted && !ctx.other_planted {
+                        if self.pass(ctx.player, ctx.weapon, side, ctx.now) {
+                            pierce::dropped_from_body(side);
+                            out.suppress_blade = true;
+                            out.loose_active = true;
+                            return out;
+                        }
+                    } else if (opening == Opening::Fall || opening == Opening::Pass) && !stays {
                         let body_hand = crate::mechanics::belt::m::<[f32; 4]>(ctx.player, "GetWorldPosition", &[])
                             .ok()
                             .zip(crate::mechanics::belt::m::<[f32; 4]>(ctx.player, "GetWorldForward", &[]).ok())
@@ -1645,8 +2032,9 @@ impl KatanaState {
                                     .then(|| from_body(ctx.snap.hand_world_pos[side], [ft[0], ft[1], ft[2]], [fw[0], fw[1], fw[2]]))
                                     .flatten()
                             });
-                        let holster_waiting = self.pad.is_none()
-                            && side == ctx.native_side
+                        let holster_waiting = !planted
+                            && self.pad.is_none()
+                            && side == self.home_side
                             && since < HOLSTER_WAIT
                             && self.near_holster(side, body_hand);
                         if holster_waiting {
@@ -1654,28 +2042,27 @@ impl KatanaState {
                                 o.v = None;
                                 o.w = None;
                             }
-                        } else if self.pad.is_none() && holster::release_into(side, ctx.weapon) {
+                        } else if !planted
+                            && self.pad.is_none()
+                            && side == self.home_side
+                            && holster::release_into(side, ctx.weapon)
+                        {
                             self.forget();
-                        } else if ctx.surface_stab_can_leave[side] {
+                        } else if planted {
                             // 1:1 `surface_stab.lua:232-246`: leave blade embedded in wall/surface instead of dropping!
                             if let (Some(wp), Some(lp)) = (read_world_pose(ctx.weapon), read_local_pose(ctx.weapon)) {
                                 if len3(lp.p) <= 1.5 && detach_slot(ctx.weapon) {
-                                    let home = if !self.turn.reversed {
-                                        self.home = lp;
-                                        self.home_side = side;
-                                        lp
-                                    } else {
-                                        self.turn.home.unwrap_or(self.home)
-                                    };
+                                    self.leave_hand(side, lp);
                                     let item_id = crate::mechanics::belt::m::<[u64; 2]>(ctx.weapon, "GetItemID", &[])
                                         .unwrap_or([0, 0]);
                                     self.forget();
-                                    out.leave_surface = Some((side, wp, item_id, self.item_key, shape, self.home_side, home));
+                                    out.leave_surface = Some((side, wp, item_id, self.item_key, shape, self.home_side, self.home));
                                     out.suppress_blade = true;
                                     return out;
                                 }
                             }
-                        } else if self.start_drop(ctx.player, ctx.weapon, side, ctx.now) {
+                        } else if !ctx.other_planted && self.start_drop(ctx.player, ctx.weapon, side, ctx.now) {
+                            pierce::dropped_from_body(side);
                             out.suppress_blade = true;
                             out.loose_active = true;
                             return out;
@@ -1705,6 +2092,25 @@ mod tests {
 
         let kn = reversed_pose(home, 1, false);
         assert!((kn.p[2] - (-0.044)).abs() < 1e-4, "knife reversed z={}", kn.p[2]);
+    }
+
+    #[test]
+    fn a_hand_is_free_from_the_drop_until_the_blade_comes_back() {
+        for mode in [LooseMode::Fly, LooseMode::Rest, LooseMode::Return] {
+            assert!(frees_hand(mode, false));
+            assert!(!frees_hand(mode, true), "the hand holds another weapon");
+        }
+        assert!(!frees_hand(LooseMode::Seat, false), "the fingers close on it");
+    }
+
+    #[test]
+    fn a_knife_that_leaves_the_hand_keeps_its_place_in_the_game() {
+        let at = |z: f32| Pose { p: [0.0, 0.0, z], q: Q_ID };
+        let (now, before) = (at(0.01), at(0.02));
+        assert_eq!(knife_home(false, None, now, before), now, "as the game holds it");
+        assert_eq!(knife_home(true, Some(at(0.03)), now, before), at(0.03), "turned round in the hand");
+        assert_eq!(knife_home(true, None, now, before), before, "taken the other way round");
+        assert_eq!(knife_home(false, Some(at(0.03)), now, before), before, "taken so, then turned upright");
     }
 
     #[test]

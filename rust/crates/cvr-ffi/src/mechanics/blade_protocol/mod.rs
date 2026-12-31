@@ -17,11 +17,15 @@
 //! (with added police revive guard, combo voice mute & BreachExplosion protection), and `vr_healing.rs`.
 
 pub mod balance;
+pub mod blade_film;
 pub mod blade_push;
+pub mod body_blow;
 pub mod body_lean;
 pub mod combat_guards;
+pub mod corpse_cut;
 pub mod deploy;
 pub mod effects;
+pub mod gun_press;
 pub mod hybrid;
 pub mod impact;
 pub mod katana;
@@ -29,9 +33,12 @@ pub mod parry;
 pub mod planted_blade;
 pub mod posture;
 pub mod surface_stab;
+pub mod sword_grip;
+pub mod sword_hold;
 pub mod traversal;
 pub mod wall_struggle;
 
+use crate::mechanics::blade::pierce::BladeArchetype;
 use crate::mechanics::lobby_rtti::{self as rt, Val, A};
 use crate::mechanics::menu_rt as r;
 use crate::script_hooks::{Call, HookFn, Kind};
@@ -83,6 +90,7 @@ pub struct Config {
     pub wall_stop: AtomicBool,
     pub drop_katana: AtomicBool,
     pub trigger_deploy: AtomicBool,
+    pub combos: AtomicBool,
 }
 
 impl Config {
@@ -114,6 +122,7 @@ impl Config {
             wall_stop: AtomicBool::new(true),
             drop_katana: AtomicBool::new(true),
             trigger_deploy: AtomicBool::new(true),
+            combos: AtomicBool::new(true),
         }
     }
 }
@@ -158,6 +167,7 @@ fn sync_cfg_from_live_controls() {
     CFG.finisher_resistance.store(cvr_settings::lc!(bpFinisherResistance) != 0, Ordering::Relaxed);
     CFG.drop_katana.store(cvr_settings::lc!(bpDropKatana) != 0, Ordering::Relaxed);
     CFG.trigger_deploy.store(cvr_settings::lc!(bpTriggerDeploy) != 0, Ordering::Relaxed);
+    CFG.combos.store(cvr_settings::lc!(bpCombos) != 0, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------ Shared Geometry & Math
@@ -909,6 +919,9 @@ pub fn filter_process_pipeline(hit: &Handle, attack: &Handle) -> bool {
     let proj = rt::field(hit, "projectionPipeline").is_some_and(|v| v.bool());
     let tid = if target.is_null() { 0 } else { crate::mechanics::melee::entity_id(&target) };
 
+    if !proj && crate::mechanics::blade::combo::owns(tid) {
+        return true;
+    }
     if !proj && !data.is_null() && tid != 0 {
         let breach_flag = r::ev("hitFlag", "BreachExplosion");
         if breach_flag >= 0.0
@@ -931,6 +944,9 @@ pub fn filter_process_pipeline(hit: &Handle, attack: &Handle) -> bool {
         if !allow {
             return true;
         }
+    }
+    if crate::mechanics::blade::pierce_strike::claim(attack, if proj { 0 } else { tid }) == Some(false) {
+        return true;
     }
     if let Some(world_tid) = effects::lookup_world_attack(aptr) {
         if proj || target.is_null() || r::is_a(&target, "ScriptedPuppet") || (world_tid != 0 && tid != world_tid) {
@@ -974,6 +990,17 @@ pub fn notify_flesh_hit(side: usize, _weapon: &Handle, _heat_exempt: bool, amoun
         return;
     }
     with_state(|st| st.effects.add_flesh_blood(side.min(1), amount));
+}
+
+/// The dead in the way of a weapon the blade stages do not follow (a machete, a bat, a fist): the game's own blows
+/// pass them by.
+pub fn strike_the_dead(player: &Handle, swings: &[effects::Swing]) {
+    if !CFG.enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut g) = STATE.try_lock() else { return };
+    let cuts = CFG.corpse_dismember_enabled.load(Ordering::Relaxed);
+    g.get_or_insert_with(State::default).effects.strike_the_dead(player, swings, cuts, crate::mechanics::melee::real_time());
 }
 
 /// Live friction heat `0.0..=1.0` on `side` (used by `blade/pierce.rs` for Thermal Armor Melt!).
@@ -1194,6 +1221,56 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(g.get_or_insert_with(State::default))
 }
 
+/// A blade as `blade::pierce_live` needs it: where it is, the hand that pushes it, and whether that hand is free to.
+#[derive(Clone, Copy)]
+pub struct Reach {
+    pub arch: BladeArchetype,
+    pub hybrid: bool,
+    pub base: [f32; 3],
+    pub tip: [f32; 3],
+    pub wrist: Option<[f32; 3]>,
+    pub body: [f32; 3],
+    pub free: bool,
+}
+
+/// The blade of this hand on the last `tick`; `held` is what the weapon in hand is.
+pub fn reach(side: usize, held: Option<BladeArchetype>) -> Option<Reach> {
+    with_state(|st| {
+        let b = st.last_blades[side]?;
+        Some(Reach {
+            arch: if b.is_hybrid { BladeArchetype::Mantis } else { held? },
+            hybrid: b.is_hybrid,
+            base: b.base,
+            tip: b.tip,
+            wrist: st.prev_raw_hands[side],
+            body: st.prev_body_origin?,
+            free: st.traversal.anchored_sides() == [false; 2]
+                && !st.traversal.is_dive_active()
+                && !st.surface_stab.is_active(side),
+        })
+    })
+}
+
+/// The corpses seen near the player lately, also those the game's targeting no longer lists.
+pub fn known_corpses() -> Vec<(u64, WeakHandle)> {
+    with_state(|st| st.effects.known_corpses())
+}
+
+/// The player stands on something.
+pub fn on_the_ground() -> bool {
+    with_state(|st| st.traversal.is_grounded_for_leap())
+}
+
+/// How far a blade has bent this person, m.
+pub fn leaned(eid: u64) -> f32 {
+    with_state(|st| st.body_lean.leaned(eid))
+}
+
+/// The tip goes into the wall behind someone.
+pub fn mark_stab(player: &Handle, at: [f32; 3], normal: [f32; 3], material: &str) {
+    with_state(|st| st.effects.spawn_surface_stab_fx(player, at, normal, material));
+}
+
 /// Hook table installed once by `reds_hooks::install_all()`.
 pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 18] = [
     ("MeleeBlockDecisions", "EnterCondition", Kind::Override, parry::on_flat_block_decision),
@@ -1290,6 +1367,7 @@ fn suspend_active_state() {
             st.wall_plane = [None, None];
         }
     }
+    katana::free_hand(0);
     parry::clear_guard_and_sparks();
     cvr_rig::vrik::blade_pose::clear_constraint(-1);
     cvr_rig::vrik::physhands::bp_blade::sync_state(false, false, [0.0; 3], 1.0, -1);
@@ -1306,6 +1384,7 @@ fn perf_enabled() -> bool {
 pub(in crate::mechanics) fn tick(dt: f32) {
     sync_cfg_from_live_controls();
     if !CFG.enabled.load(Ordering::Relaxed) || dt <= 0.0 {
+        katana::free_hand(0);
         return;
     }
     if dt > 0.12 {
@@ -1508,7 +1587,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                 }
             }
         }
-    } else if (is_katana || is_knife) && !weapon.is_null() && !st.planted_blade.is_embedded() {
+    } else if (is_katana || is_knife) && !weapon.is_null() && !st.planted_blade.holds(&weapon) {
         let k_side = if weapon_in_left { 0usize } else { 1usize };
         if let Some((base, tip, wq, wp, origin_local, tip_local)) =
             read_katana_segment(&weapon, &snap, k_side, is_knife)
@@ -1558,11 +1637,13 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         || st.traversal.is_dive_active()
         || st.traversal.owns_grip(free_side)
         || st.traversal.owns_trigger(free_side);
-    let sword_dash_busy = is_katana
-        && !is_knife
-        && charged_leap_on
-        && st.traversal.is_grounded_for_leap()
-        && triggers[k_side] >= 0.55;
+    // The free hand on the sword slides along it with its trigger: that is no hybrid blade.
+    let sword_dash_busy = st.katana.two_handed()
+        || is_katana
+            && !is_knife
+            && charged_leap_on
+            && st.traversal.is_grounded_for_leap()
+            && triggers[k_side] >= 0.55;
     let throwing_held = if weapon.is_null() {
         false
     } else {
@@ -1574,6 +1655,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             false
         }
     };
+    let held_gun = (other_weapon
+        && triggers[free_side] >= hybrid::TRIGGER_RELEASE_THRESH
+        && r::b(&weapon, "IsRanged", &[]))
+    .then(|| gun_press::HeldGun::read(&weapon))
+    .flatten();
     let hybrid_ctx = hybrid::HybridTickCtx {
         cfg: &CFG,
         player: &player,
@@ -1586,6 +1672,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         snap: &snap,
         raw_hands,
         triggers,
+        gun: held_gun,
         shared_162,
         shared_165: shared(165),
         heat_f32: hybrid_heat_f32,
@@ -1634,7 +1721,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         weapon_eid,
         is_katana,
         is_knife,
-        native_side: if weapon_in_left { 0 } else { 1 },
+        native_side: if cvr_rig::vrik::cyberware_natives::weapon_in_left_hand() { 0 } else { 1 },
         snap: &snap,
         triggers,
         grips,
@@ -1643,33 +1730,36 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         climbing: climbing_any,
         air_dive: st.traversal.is_dive_active(),
         surface_stab_can_leave: [
-            st.surface_stab.can_leave(0).is_some(),
-            st.surface_stab.can_leave(1).is_some(),
+            st.surface_stab.can_leave(0).is_some() || crate::mechanics::blade::pierce::can_leave_in_body(0),
+            st.surface_stab.can_leave(1).is_some() || crate::mechanics::blade::pierce::can_leave_in_body(1),
         ],
-        planted_embedded: st.planted_blade.is_embedded(),
+        planted_embedded: st.planted_blade.holds(&weapon),
+        other_planted: st.planted_blade.is_embedded() && !st.planted_blade.holds(&weapon),
         hybrid_side,
         dt,
         now,
     };
     let k_out = st.katana.tick(&k_ctx);
+    follow_blood(st, weapon_in_left, now);
     if let Some((l_side, wp, item_id, item_key, shape, home_side, home_local)) = k_out.leave_surface {
-        if let Some(spec) = st.surface_stab.can_leave(l_side) {
-            if st.surface_stab.leave(&player, l_side, now) {
-                let _ = st.planted_blade.plant_in_surface(
-                    &weapon,
-                    wp,
-                    item_id,
-                    item_key,
-                    shape,
-                    home_side,
-                    home_local,
-                    l_side,
-                    spec,
-                );
-            }
+        let spec = crate::mechanics::blade::pierce::leave_in_body(l_side, now)
+            .or_else(|| st.surface_stab.can_leave(l_side).filter(|_| st.surface_stab.leave(&player, l_side, now)));
+        if let Some(spec) = spec {
+            let _ = st.planted_blade.plant_in_surface(
+                &weapon,
+                wp,
+                item_id,
+                item_key,
+                shape,
+                home_side,
+                home_local,
+                l_side,
+                spec,
+            );
         }
     }
-    if weapon_eid != 0 && (is_katana || is_knife) && !k_out.loose_active && !st.planted_blade.is_embedded() {
+    katana::free_hand(st.katana.out_of_hand());
+    if weapon_eid != 0 && (is_katana || is_knife) && !k_out.loose_active && !st.planted_blade.holds(&weapon) {
         let ik = crate::mechanics::belt::m::<[u64; 2]>(&weapon, "GetItemID", &[])
             .ok()
             .map(|id| crate::mechanics::holster::item_key(&id))
@@ -1681,9 +1771,6 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         } else {
             let _ = st.planted_blade.restore_drawn(weapon_eid, now);
         }
-    }
-    if let Some((from, to)) = k_out.blood_pass {
-        st.effects.transfer_blood_pass(from, to, now);
     }
     for side in 0..2 {
         if k_out.sword_busy_bump[side] > 0.0 {
@@ -1741,6 +1828,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     let t3 = perf_on.then(Instant::now);
     let deploy_ready = [st.deploy.is_climb_ready(0), st.deploy.is_climb_ready(1)];
     let cur_heat = [st.effects.heat(0), st.effects.heat(1)];
+    let mut dash_triggers = triggers;
+    if let Some(side) = k_out.trigger_reserved {
+        dash_triggers[side] = 0.0;
+    }
     let trav_out = st.traversal.tick(
         &CFG,
         &player,
@@ -1750,7 +1841,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         &snap,
         &blades,
         grips,
-        triggers,
+        dash_triggers,
         airborne,
         cur_heat,
         dt,
@@ -1822,10 +1913,20 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         } else {
             st.surface_stab.record(side, b_opt, blade_wrists[side], raw_hands[side], snap.body_origin, now);
             if let Some(b) = b_opt {
-                if !climbing_any
-                    && !st.traversal.is_dive_active()
-                    && !crate::mechanics::blade::pierce::is_pierce_or_lodged(side)
-                {
+                let barred = if climbing_any {
+                    Some("climbing")
+                } else if st.traversal.is_dive_active() {
+                    Some("diving")
+                } else if crate::mechanics::blade::pierce::is_pierce_or_lodged(side) {
+                    Some("in someone")
+                } else if crate::mechanics::blade::pierce::is_about_to_enter(side, now) {
+                    Some("someone close")
+                } else {
+                    None
+                };
+                if let Some(why) = barred {
+                    st.surface_stab.barred(side, why);
+                } else {
                     if let Some((hit_pos, hit_norm, mat_name)) =
                         st.surface_stab.scan(&player, side, weapon_eid, b, blade_wrists[side], raw_hands[side], now)
                     {
@@ -1834,6 +1935,8 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                 }
             }
         }
+        let touching = st.wall_plane[side].filter(|_| st.wall_hold[side]).map(|w| w.normal);
+        st.surface_stab.note_against(side, b_opt, touching, now);
     }
     let cur_weapon_ik = if weapon.is_null() {
         0
@@ -1847,13 +1950,34 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         &player,
         snap.body_origin,
         cur_weapon_ik,
+        usize::from(!weapon_in_left),
         &snap,
         grips,
         &mut st.surface_stab,
         dt,
         now,
     );
-    if embedded_active {
+    if let Some(fallen) = st.planted_blade.fallen.take() {
+        if let Some(wp) = st.planted_blade.last_pose {
+            st.katana.fall(fallen, wp, now);
+        }
+    }
+    if let Some(((entry, axis, depth), wp, side)) = st.planted_blade.redrawn.take() {
+        let w = sword_grip::wrist_for(side, wp, katana::read_local_pose(&weapon).unwrap_or_default());
+        crate::mechanics::blade::pierce::left_resumed(crate::mechanics::blade::pierce::Retaken { side, entry, axis, depth, wrist: (w.p, w.q) });
+    }
+    if let Some((emb, side)) = st.planted_blade.taken.take() {
+        if let Some(wp) = st.planted_blade.last_pose {
+            let was_left = crate::mechanics::weapon_in_left_hand();
+            let wound = emb.in_wound();
+            let wrist = st.katana.seize(&player, emb, wp, side, now, wound.is_some());
+            if let Some(((entry, axis, depth), w)) = wound.zip(wrist) {
+                crate::mechanics::blade::pierce::left_resumed(crate::mechanics::blade::pierce::Retaken { side, entry, axis, depth, wrist: (w.p, w.q) });
+            }
+            follow_blood(st, was_left, now);
+        }
+    }
+    if embedded_active && (st.planted_blade.holds(&weapon) || !st.planted_blade.is_embedded()) {
         for side in 0..2 {
             if blades[side].is_some_and(|b| b.is_katana || b.is_knife) {
                 blades[side] = None;
@@ -1871,6 +1995,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             climb_sides[1] || st.surface_stab.is_active(1) || crate::mechanics::blade::pierce::is_pierce_or_lodged(1),
         ],
         katana_busy: k_out.busy_for_blood,
+        two_handed: st.katana.two_handed(),
         near_npcs: &st.near_npcs,
         element: cur_elem,
     };
@@ -1998,6 +2123,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             } else if impact::accept(tid, hit.side, now, Some(dir_n), speed) {
                 let _ = impact::hit(&hit.npc, tid, hit.hit_pos, speed, false, now);
             }
+            impact::struck_alive(tid, hit.side, now);
         }
         crate::mechanics::blade::pierce::on_confirmed_hybrid_hit(
             &player,
@@ -2047,6 +2173,14 @@ fn collect_nearby_living_npcs(player: &Handle, out: &mut Vec<[f32; 3]>) {
         if let Ok(p) = crate::mechanics::belt::m::<[f32; 4]>(&ent, "GetWorldPosition", &[]) {
             out.push([p[0], p[1], p[2]]);
         }
+    }
+}
+
+/// The blood on a blade goes with it to the other hand.
+fn follow_blood(st: &mut State, was_left: bool, now: f64) {
+    let is_left = crate::mechanics::weapon_in_left_hand();
+    if is_left != was_left {
+        st.effects.transfer_blood_pass(usize::from(!was_left), usize::from(!is_left), now);
     }
 }
 

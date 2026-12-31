@@ -31,6 +31,7 @@ use cvr_physhands::bp_blade_math::{
     ImpaleDrive, ImpaleHandRetreat, NpcCapsuleSpec, PxBounds as BpBounds, PxJointLinearLimit, PxTransform as BpTf, Quat,
     Vec3, BLADE_SEGMENT_COUNT, HUMAN_CORPSE_PARTS, MAX_IMPALE_SLOTS,
 };
+use cvr_physhands::corpse_tow::{share, Tow};
 use std::sync::Mutex;
 
 pub const MAX_NPC_CAPSULES: usize = 32;
@@ -227,6 +228,37 @@ struct ImpulseRequestData {
     stamp_ms: u64,
     valid: bool,
 }
+
+/// A dead body the blade of a hand moves: whose, the middle of its wound and the bone there (world), what is asked.
+#[derive(Clone, Copy)]
+struct TowRequest {
+    key: u64,
+    wound_id: u64,
+    wound: Vec3,
+    bone: Vec3,
+    trunk: bool,
+    tow: Tow,
+    stamp_ms: u64,
+}
+const TOW0: TowRequest = TowRequest {
+    key: 0,
+    wound_id: 0,
+    wound: Vec3::ZERO,
+    bone: Vec3::ZERO,
+    trunk: false,
+    tow: Tow { strain: Vec3::ZERO, lean: Vec3::ZERO, axis: Vec3::ZERO, depth: 0.0, both_hands: false },
+    stamp_ms: 0,
+};
+/// The body each blade is in, the part it went through first.
+#[derive(Clone, Copy)]
+struct TowedBody {
+    wound_id: u64,
+    parts: [(P, u64); MOST_TOWED],
+    count: usize,
+    look_at_ms: u64,
+}
+const MOST_TOWED: usize = 32;
+const TOWED0: TowedBody = TowedBody { wound_id: 0, parts: [(core::ptr::null_mut(), 0); MOST_TOWED], count: 0, look_at_ms: 0 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
@@ -431,6 +463,7 @@ static SOLVED_POSE_CH: [Seq<SolvedPoseData>; 2] = [Seq::new(SOLVED0), Seq::new(S
 static NPC_CAPSULES_CH: Seq<NpcCapsulesData> = Seq::new(NPC_CAPS0);
 static IMPALE_REQ_CH: [Seq<ImpaleRequestData>; 2] = [Seq::new(IMPALE_REQ0), Seq::new(IMPALE_REQ0)];
 static IMPULSE_REQ_CH: Seq<ImpulseRequestData> = Seq::new(IMPULSE_REQ0);
+static TOW_CH: [Seq<TowRequest>; 2] = [Seq::new(TOW0), Seq::new(TOW0)];
 static CORPSE_PIN_CH: Seq<CorpsePinRequest> = Seq::new(CPIN_REQ0);
 static CORPSE_RECALL_CH: Seq<CorpseRecallRequest> = Seq::new(CRECALL0);
 static CORPSE_PIN_REPORT_CH: Seq<CorpsePinReport> = Seq::new(CPIN_REP0);
@@ -572,6 +605,7 @@ struct EngineState {
     handled_impulse_seq: u32,
 
     corpse_pin: CorpsePinState,
+    towed: [TowedBody; 2],
     thrust_pierce_until_ms: [u64; 2],
     thrust_pierce_applied: [bool; 2],
 
@@ -644,6 +678,7 @@ unsafe fn engine_mut() -> &'static mut EngineState {
         handled_impulse_seq: 0,
 
         corpse_pin: CorpsePinState::EMPTY,
+        towed: [TOWED0; 2],
         thrust_pierce_until_ms: [0; 2],
         thrust_pierce_applied: [false; 2],
 
@@ -889,6 +924,7 @@ pub unsafe fn on_scene_change(new_scene: P) {
 
 unsafe fn abandon_scene(e: &mut EngineState, new_scene: P, now_ms: u64) {
     e.active_scene = new_scene;
+    e.towed = [TOWED0; 2];
     for s in 0..2 {
         e.impale[s] = [ImpaleSlot::EMPTY; MAX_IMPALE_SLOTS];
         e.impale_active_count[s] = 0;
@@ -2567,6 +2603,72 @@ unsafe fn step_corpse_pin(e: &mut EngineState, sc: P, dt: f32) {
     report(&mut e.corpse_pin, CorpsePinCode::Held, gap);
 }
 
+/// The dead bodies held on a blade are drawn after the hands (`corpse_tow`).
+unsafe fn step_tow(e: &mut EngineState, sc: P, dt: f32, now_ms: u64) {
+    for side in 0..2 {
+        let Some(req) = TOW_CH[side].read().filter(|r| r.key != 0 && now_ms.saturating_sub(r.stamp_ms) <= 100) else {
+            // (kept: the hand may only rest)
+            continue;
+        };
+        let (wound, bone) = (vsub(req.wound, e.active_origin), vsub(req.bone, e.active_origin));
+        let known = e.towed[side].wound_id == req.wound_id;
+        let whole = |t: &TowedBody| t.count > 0 && t.parts[..t.count].iter().all(|&(a, ud)| impaled_actor_alive(a, ud));
+        let found = !known || !whole(&e.towed[side]);
+        if found {
+            if known && now_ms < e.towed[side].look_at_ms {
+                continue;
+            }
+            let mut body = TowedBody { wound_id: req.wound_id, look_at_ms: now_ms + 100, ..TOWED0 };
+            if let Some((part, ud)) = find_corpse_body(sc, wound, bone, 0.25, req.trunk) {
+                (body.parts[0], body.count) = ((part, ud), 1);
+                each_actor_body(sc, |a, other, _| {
+                    if other as u32 == ud as u32 && body.count < MOST_TOWED && body.parts[..body.count].iter().all(|p| p.0 != a) {
+                        body.parts[body.count] = (a, other);
+                        body.count += 1;
+                    }
+                });
+            }
+            e.towed[side] = body;
+        }
+        let body = e.towed[side];
+        // What each part shares of the wound's own movement; a part the game holds still has none.
+        let (mut shares, mut kg, mut lin) = ([0.0f32; MOST_TOWED], 0.0f32, Vec3::ZERO);
+        for (s, &(a, _)) in shares.iter_mut().zip(&body.parts[..body.count]) {
+            let vel = px_lin_vel(a);
+            if (px::rigid_body_flags(a) & 1) != 0 || !finite3(vel) {
+                continue;
+            }
+            *s = if a == body.parts[0].0 { 1.0 } else { share(len3(vsub(px_global_pose(a).p, wound))) };
+            let m = *s * px::mass(a);
+            (kg, lin) = (kg + m, vadd(lin, vmul(vel, m)));
+        }
+        if found && body.count > 0 {
+            let ud = body.parts[0].1;
+            cvr_host::log!(
+                "[bp] a body held on the blade of hand {side}: part {} of {}, {} in all, {kg:.0} kg drawn\n",
+                (ud >> 32) & 0xFFFF, ud as u32, body.count
+            );
+        }
+        if kg < 0.1 || shares[0] == 0.0 {
+            continue;
+        }
+        lin = vmul(lin, 1.0 / kg);
+        let part = body.parts[0].0;
+        let ang = px_ang_vel(part);
+        let (to_lin, to_ang) = req.tow.step(kg, lin, ang, dt.clamp(0.0, 0.05));
+        let change = vsub(to_lin, lin);
+        for (&s, &(a, _)) in shares.iter().zip(&body.parts[..body.count]) {
+            if s > 0.0 {
+                px_wake_up(a);
+                px_set_lin_vel(a, vadd(px_lin_vel(a), vmul(change, s)), true);
+            }
+        }
+        if finite3(to_ang) {
+            px_set_ang_vel(part, to_ang, true);
+        }
+    }
+}
+
 unsafe fn step_impulse_request(e: &mut EngineState, sc: P, now_ms: u64) {
     let Some(req) = IMPULSE_REQ_CH.read().filter(|r| r.valid && r.seq != e.handled_impulse_seq) else {
         return;
@@ -2687,6 +2789,7 @@ pub unsafe fn before_simulate(sc: P, origin: &[f32; 3], dt: f32) {
     step_census(e, sc, &sync, sync_fresh, now_ms);
     update_player_pace(e, &sync, sync_fresh, now_ms);
     step_corpse_pin(e, sc, dt);
+    step_tow(e, sc, dt, now_ms);
 
     if !e.filter_ready {
         for s in 0..2 {
@@ -3220,6 +3323,15 @@ pub fn request_corpse_pin(
         }
     }
     result
+}
+
+/// The blade of `side` moves the dead body `key`: `wound` the middle of its wound and `bone` the bone there (world),
+/// `trunk` when it is no limb, `wound_id` its own for every time a blade goes in. To be told again on every frame it lasts.
+pub fn request_tow(side: usize, key: u64, wound_id: u64, wound: [f32; 3], bone: [f32; 3], trunk: bool, tow: Tow) {
+    let (wound, bone) = (Vec3::from_arr(wound), Vec3::from_arr(bone));
+    if side < 2 && available() && finite3(wound) && finite3(bone) && finite3(tow.strain) && finite3(tow.lean) {
+        TOW_CH[side].write(&TowRequest { key, wound_id, wound, bone, trunk, tow, stamp_ms: tick_ms() });
+    }
 }
 
 /// Apply a radial linear impulse to the nearest dynamic ragdoll/prop body within `radius`.

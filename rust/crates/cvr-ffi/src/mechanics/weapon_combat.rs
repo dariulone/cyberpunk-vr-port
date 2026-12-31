@@ -14,6 +14,7 @@
 //! - an ordinary melee weapon's swing from the grip's physical movement (VRMeleeInputFrame), the blade swept between
 //!   frames (VRMeleeSweepHit).
 use crate::script_call::{call_native, method, Value};
+use super::blade_protocol::{body_blow::Arm, effects::Swing};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
@@ -214,6 +215,26 @@ struct Ordinary {
     peak: f64,
     live_until: f64,
     repeat_age: f64,
+    left: bool,
+    whole: Option<f64>, // grip to the far end
+    arm: Option<Option<Arm>>, // what it is to a corpse
+}
+
+/// How long the first motion of a hand that just took the blade is still the taking of it.
+const TAKEN_MUTE: f64 = 0.10;
+impl Ordinary {
+    /// The stroke is measured on the hand that has the blade. Out of any hand, or in another one, nothing before now
+    /// is a stroke: true when there is nothing to measure on this frame.
+    fn follow(&mut self, sample: &OSample, out_of_hand: bool, left: bool) -> bool {
+        if !out_of_hand && self.left == left {
+            return false;
+        }
+        self.left = left;
+        (self.sample, self.geometry, self.history) = (sample.clone(), sample.clone(), vec![sample.clone()]);
+        (self.episode, self.began_on_hit, self.quiet, self.direction, self.repeat_age) = (false, false, None, None, 0.0);
+        self.mute = self.mute.max(sample.time + TAKEN_MUTE);
+        true
+    }
 }
 
 /// physical_throw.lua's state.
@@ -604,6 +625,14 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
             if hit > 0 {
                 h.began_on_hit = true;
             }
+            let world = |p: &[V4]| p.iter().map(|p| v3(*p)).collect::<Vec<V3>>();
+            let mut swings = swings_of_the_arm(kind, side, &world(points), &world(&prev), &rel, h.rel.as_deref().unwrap_or(&[]), h.time.map_or(0.0, |t| now - t));
+            if !swings.is_empty() {
+                if kind == 1 && super::melee::weapon_is_type(weapon, "Cyb_StrongArms") {
+                    swings.iter_mut().for_each(|s| s.arm = Arm::StrongFist);
+                }
+                super::blade_protocol::strike_the_dead(player, &swings);
+            }
         }
         (h.rel, h.points, h.origin, h.time, h.track_time) = (Some(rel), Some(points.clone()), Some(origin), Some(now), Some(track_now));
         (h.control, h.rotation, h.track_origin) = (Some(control), Some(rotation), Some(control[3]));
@@ -690,6 +719,80 @@ fn o_sweep(o: &mut Ordinary, player: &Handle, weapon: &Handle, sample: &OSample,
     if hit > 0 && active {
         o.began_on_hit = true;
     }
+    let end = scaled(sub(sample.relative_tip, old.relative_tip), 1.0 / dt.max(1e-3));
+    if travel > 0.001 && fast_enough(end) && !super::holster::holster_intent_active(1.0) {
+        if let Some(arm) = *o.arm.get_or_insert_with(|| arm_against_the_dead(weapon)) {
+            let whole = *o.whole.get_or_insert_with(|| {
+                let kind = MELEE_ENDS.iter().find(|(name, _)| super::melee::weapon_is_type(weapon, name)).map_or("", |(name, _)| *name);
+                whole_length(super::hand_collision::melee_end(weapon), kind)
+            });
+            let pose = |s: &OSample| to_the_end(v3(s.position), v3(s.tip), whole);
+            let side = usize::from(!super::weapon_in_left_hand());
+            let swing = Swing { arm, side, both_hands: sample.line.is_some(), blade: pose(sample), old: Some(pose(&old)), vel: d3f(end), dt: dt as f32 };
+            super::blade_protocol::strike_the_dead(player, &[swing]);
+        }
+    }
+}
+fn d3f(v: V3) -> [f32; 3] {
+    [v[0] as f32, v[1] as f32, v[2] as f32]
+}
+/// How far a melee weapon goes past the grip by its type, where its mesh family has no measured boxes (as
+/// holster.rs's type_handle does for the other end).
+const MELEE_ENDS: [(&str, f64); 6] =
+    [("Wea_TwoHandedClub", 0.60), ("Wea_Hammer", 0.55), ("Wea_Machete", 0.50), ("Wea_Axe", 0.45), ("Wea_Chainsword", 0.70), ("Wea_OneHandedClub", 0.46)];
+fn whole_length(boxes: Option<f64>, type_name: &str) -> f64 {
+    boxes.or_else(|| MELEE_ENDS.iter().find(|(name, _)| *name == type_name).map(|(_, end)| *end)).unwrap_or(0.0)
+}
+/// The whole weapon from its grip: its Impact marker is about the middle of a bat.
+fn to_the_end(grip: V3, marker: V3, whole: f64) -> ([f32; 3], [f32; 3]) {
+    let along = sub(marker, grip);
+    let longer = (whole / len(along).max(0.05)).max(1.0);
+    let far = scaled(along, longer);
+    (d3f(grip), d3f([grip[0] + far[0], grip[1] + far[1], grip[2] + far[2]]))
+}
+fn fast_enough(end: V3) -> bool {
+    len(end) >= f64::from(super::blade_protocol::impact::MIN_HIT_SPEED)
+}
+/// What the held weapons are to a corpse, but for the katana and the knives, which the blade stages follow.
+const DEAD_ARMS: [(&str, Arm); 8] = [
+    ("Wea_Sword", Arm::Sword),
+    ("Wea_LongBlade", Arm::Sword),
+    ("Wea_Machete", Arm::Sword),
+    ("Wea_Axe", Arm::Axe),
+    ("Wea_Chainsword", Arm::Saw),
+    ("Wea_TwoHandedClub", Arm::Bat),
+    ("Wea_Hammer", Arm::Hammer),
+    ("Wea_OneHandedClub", Arm::Club),
+];
+fn arm_against_the_dead(weapon: &Handle) -> Option<Arm> {
+    if super::blade::kind(weapon) == 1 || super::melee::weapon_is_type(weapon, "Wea_Katana") {
+        return None;
+    }
+    Some(DEAD_ARMS.iter().find(|(t, _)| super::melee::weapon_is_type(weapon, t)).map_or(Arm::Club, |(_, arm)| *arm))
+}
+/// The knuckles, or the monowire by a few of its lengths, between two frames.
+fn swings_of_the_arm(kind: i32, side: usize, points: &[V3], prev: &[V3], rel: &[V3], prev_rel: &[V3], span: f64) -> Vec<Swing> {
+    let count = points.len();
+    if !(kind == 1 || kind == 3) || count < 2 || prev.len() != count || rel.len() != count || prev_rel.len() != count || !(0.001..0.12).contains(&span) {
+        return Vec::new();
+    }
+    let (arm, first, step) = if kind == 1 { (Arm::Fist, count - 2, 1) } else { (Arm::Wire, 0, (count / 5).max(1)) };
+    (first..count - 1)
+        .step_by(step)
+        .filter_map(|i| {
+            let j = (i + step).min(count - 1);
+            let end = scaled(sub(rel[j], prev_rel[j]), 1.0 / span);
+            fast_enough(end).then(|| Swing {
+                arm,
+                side,
+                both_hands: false,
+                blade: (d3f(points[i]), d3f(points[j])),
+                old: Some((d3f(prev[i]), d3f(prev[j]))),
+                vel: d3f(end),
+                dt: span as f32,
+            })
+        })
+        .collect()
 }
 /// ordinary_melee.lua's M.update: the solved item's swept points, the tracking confirming the player's motion;
 /// the XR grip's sample for the blade's pose (before any virtual resistance).
@@ -725,6 +828,11 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
         }
     }
     let tracking = Some(input[2]);
+    sample.time = s.ordinary_clock;
+    let (loose, left) = (super::blade_protocol::katana::is_real_weapon_loose(), super::weapon_in_left_hand());
+    if s.ordinary.as_mut().is_some_and(|o| o.follow(&sample, loose, left)) {
+        return Ok(tracking);
+    }
     let mut previous = s.ordinary.as_ref().map(|o| o.sample.clone());
     let leap_move = super::melee::is_leap_movement(player);
     let repeated = previous.as_ref().is_some_and(|p| p.epoch == sample.epoch);
@@ -787,6 +895,9 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
             peak: 0.0,
             live_until: -1.0,
             repeat_age: 0.0,
+            left: super::weapon_in_left_hand(),
+            whole: None,
+            arm: None,
         });
         return Ok(tracking);
     };
@@ -1256,6 +1367,89 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 }
 
 #[cfg(test)]
+mod blade_hand_tests {
+    use super::*;
+
+    fn at(time: f64, x: f32) -> OSample {
+        OSample {
+            id: (time * 1000.0) as u64,
+            control: [x, 0.0, 0.0, 1.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            position: [x, 0.0, 0.0, 1.0],
+            tip: [x, 0.9, 0.0, 1.0],
+            origin: [0.0; 3],
+            relative_grip: [f64::from(x), 0.0, 0.0],
+            relative_tip: [f64::from(x), 0.9, 0.0],
+            stamp: (time * 1000.0) as f32,
+            epoch: (time * 1000.0) as f32,
+            line: None,
+            time,
+        }
+    }
+    /// A stroke is under way in the right hand.
+    fn swinging() -> Ordinary {
+        Ordinary {
+            sample: at(5.02, 0.2),
+            geometry: at(5.02, 0.2),
+            history: vec![at(5.00, 0.0), at(5.02, 0.2)],
+            mute: 1.0,
+            armed: true,
+            sound_armed: true,
+            last_begin: -10.0,
+            last_sound: -10.0,
+            quiet: None,
+            direction: Some([1.0, 0.0, 0.0]),
+            strong: false,
+            episode: true,
+            began_on_hit: true,
+            peak: 5.0,
+            live_until: 5.08,
+            repeat_age: 0.0,
+            left: false,
+            whole: None,
+            arm: None,
+        }
+    }
+
+    #[test]
+    fn a_bat_strikes_with_its_whole_length() {
+        let far = |marker: f64, boxes: Option<f64>, kind: &str| f64::from(to_the_end([1.0, 0.0, 0.0], [1.0, 0.0, marker], whole_length(boxes, kind)).1[2]);
+        assert!((far(0.35, None, "Wea_TwoHandedClub") - 0.60).abs() < 1e-4, "the marker is the middle of a bat");
+        assert!((far(0.35, Some(0.465), "Wea_OneHandedClub") - 0.465).abs() < 1e-4, "the measured boxes first");
+        assert!((far(0.75, None, "Wea_Machete") - 0.75).abs() < 1e-4, "never shorter than the marker");
+        assert!((far(0.35, None, "Wea_Sword") - 0.35).abs() < 1e-4, "nothing known: the marker");
+    }
+
+    #[test]
+    fn the_hand_that_keeps_the_blade_goes_on_with_its_stroke() {
+        let mut o = swinging();
+        assert!(!o.follow(&at(5.03, 0.3), false, false));
+        assert!(o.episode && o.history.len() == 2 && o.mute == 1.0);
+    }
+
+    #[test]
+    fn a_blade_on_the_ground_makes_no_stroke_and_no_sound() {
+        let mut o = swinging();
+        for (i, x) in [0.4f32, 0.9, 1.4].into_iter().enumerate() {
+            let now = 5.03 + i as f64 * 0.011;
+            assert!(o.follow(&at(now, x), true, false), "the hand alone swings nothing");
+            assert!(!o.episode && o.history.len() == 1 && o.history[0].control[0] == x);
+            assert!(o.sample.control[0] == x && o.geometry.control[0] == x, "measured from where the hand is now");
+        }
+        assert!(o.mute > 5.05, "closing the hand on it is no stroke either");
+        assert!(!o.follow(&at(5.06, 1.5), false, false), "back in the hand it is one again");
+    }
+
+    #[test]
+    fn a_blade_passed_to_the_other_hand_starts_a_new_measure_there() {
+        let mut o = swinging();
+        assert!(o.follow(&at(5.03, -0.6), false, true), "the hands are far apart: that is not a stroke");
+        assert!(!o.episode && o.history.len() == 1);
+        assert!(!o.follow(&at(5.04, -0.5), false, true));
+    }
+}
+
+#[cfg(test)]
 mod cyber_velocity_tests {
     use super::*;
 
@@ -1330,5 +1524,24 @@ mod cyber_velocity_tests {
         let peak = if sustained > 0.0 { sustained } else { speed.min(UNSUSTAINED_PEAK_CAP) };
         assert!((sustained - 8.0).abs() < 0.05, "expected ~8.0 m/s sustained, got {sustained}");
         assert!(peak >= super::super::melee::MELEE_PUSHBACK_SPEED);
+    }
+
+    #[test]
+    fn the_knuckles_and_the_wire_swing_at_the_dead() {
+        let arm: Vec<V3> = (0..4).map(|i| [0.0, 0.1 * f64::from(i), 1.0]).collect();
+        let back: Vec<V3> = arm.iter().map(|p| [p[0] - 0.03, p[1], p[2]]).collect();
+        let punch = swings_of_the_arm(1, 0, &arm, &back, &arm, &back, 0.01);
+        assert!(DEAD_ARMS.iter().all(|(t, _)| *t != "Wea_Katana"), "the blade stages follow the katana");
+        assert_eq!(punch.len(), 1);
+        assert_eq!((punch[0].arm, punch[0].side, punch[0].blade.1), (Arm::Fist, 0, [0.0, 0.3, 1.0]));
+        assert!((punch[0].vel[0] - 3.0).abs() < 1e-3, "{:?}", punch[0].vel);
+        assert!(swings_of_the_arm(1, 0, &arm, &back, &arm, &back, 0.10).is_empty(), "0.3 m/s is no blow");
+        assert!(swings_of_the_arm(2, 0, &arm, &back, &arm, &back, 0.01).is_empty(), "the blade stages follow the Mantis Blades");
+
+        let wire: Vec<V3> = (0..40).map(|i| [0.0, 0.05 * f64::from(i), 1.0]).collect();
+        let back: Vec<V3> = wire.iter().map(|p| [p[0] - 0.05, p[1], p[2]]).collect();
+        let swings = swings_of_the_arm(3, 1, &wire, &back, &wire, &back, 0.01);
+        assert!(swings.len() <= 6, "{} lengths", swings.len());
+        assert_eq!((swings[0].blade.0, swings.last().unwrap().blade.1), ([0.0, 0.0, 1.0], d3f(wire[39])), "all of it");
     }
 }

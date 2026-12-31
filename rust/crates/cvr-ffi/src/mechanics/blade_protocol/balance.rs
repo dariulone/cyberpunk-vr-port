@@ -1288,6 +1288,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_arc_brings_one_way_onto_the_other_at_every_angle() {
+        for k in 0..=36 {
+            let a = (k as f32 * 5.0).to_radians();
+            let to = [0.6 * a.sin(), 0.8 * a.sin(), a.cos()];
+            let got = qrot(arc_quat([0.0, 0.0, 1.0], to, [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]);
+            assert!(len3(sub3(got, to)) < 0.002, "at {} degrees: {got:?} for {to:?}", k * 5);
+        }
+    }
+
+    #[test]
     fn free_grip_slide_enforces_guard_clearance_and_hand_separation() {
         let mut h = home_hilt_pose(1, -0.055);
         h.guard_max = Some(-0.070);

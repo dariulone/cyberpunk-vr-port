@@ -16,16 +16,27 @@
 //! The redscript fields of WeaponObject, Attack_GameEffect, NPCPuppet and gameHitEvent are side tables here, keyed by
 //! the weapon's and the person's entity, the attack's and the hit event's object; the redscript classes are
 //! Rc<RefCell> records (their identity is the scripts' `==`).
+pub(in crate::mechanics) mod combo;
+mod combo_rules;
 mod cut;
 mod hold;
 mod hooks;
 mod mark;
 pub(in crate::mechanics) mod pierce;
+mod pierce_body;
+mod pierce_held;
+mod pierce_hold;
+mod pierce_left;
+mod pierce_live;
+mod pierce_nail;
+mod pierce_rules;
+pub(in crate::mechanics) mod pierce_strike;
 mod pose;
 mod rpg;
 pub(in crate::mechanics) mod vfx;
 
 pub(super) use hooks::HOOKS;
+pub(super) use mark::scar_the_dead;
 pub(super) use pose::{reset as pose_reset, update as pose_update};
 pub(super) use cut::box_half_extent;
 pub(super) use rpg::{hit_primary_shape, hit_rejected, publish_hit};
@@ -544,10 +555,14 @@ fn record_of(attack: &Handle) -> u64 {
     // SAFETY: a TweakDBID result.
     rt::call(&record, "GetID", &[]).map_or(0, |o| unsafe { *(o.as_ptr() as *const u64) })
 }
+/// The attack is one of the swings made here.
+fn noted(attack: &Handle) -> bool {
+    store(|s| s.attacks.contains_key(&(attack.instance as usize)))
+}
 /// The attack made that this one is (itself, or the effect's copy of it: the newest attack noted within 2 s with its
 /// record, the copy remembered).
 fn key_of(attack: &Handle) -> Option<usize> {
-    if attack.is_null() {
+    if attack.is_null() || pierce_strike::made(attack.instance as usize) {
         return None;
     }
     let ptr = attack.instance as usize;
@@ -951,10 +966,7 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
     if let Some(t) = swept_trace(&sq, &prev_start, old_b, &cur_start, b_, passive, &mut trace) {
         let npc = trace.entity();
         if r::is_a(&npc, "NPCPuppet")
-            && self::b(&npc, "IsActive")
-            && !self::b(&npc, "IsDead")
-            && !sb("ScriptedPuppet", "IsDefeated", &[A::H(&npc)])
-            && !sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(&npc)])
+            && melee::struck(pl, &npc, self::b(&npc, "IsActive") && !sb("ScriptedPuppet", "IsDefeated", &[A::H(&npc)]))
         {
             why(&format!("the trace hit a person at {t:.2}"));
             let comp = hit_representation(&npc);

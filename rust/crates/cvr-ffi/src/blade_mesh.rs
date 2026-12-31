@@ -22,7 +22,7 @@ type V4 = [f32; 4];
 
 const PREFIX: u64 = 0xd3a6_c500_0000_0000;
 const CAPACITY: usize = 9;
-const MAX_SEGMENTS: usize = 12;
+const MAX_SEGMENTS: usize = blob::MOST_MARKS;
 
 // ---- the engine's layouts (2.5; RED4ext.SDK's)
 const COMPONENT_NAME: usize = 0x40;
@@ -518,6 +518,23 @@ pub(crate) fn queue_surface_mark(target: &Handle, bone: u64, from: &V4, to: &V4,
     if !cut::make_volume(&c, &mut segment.volume) {
         return 0;
     }
+    queue_segment(target, segment, &[bone])
+}
+/// A wound on a dead body, in the frame of `bone`, on the skin that hangs from the bones `skin`; the copies it was
+/// queued to.
+pub(crate) fn queue_gash(target: &Handle, bone: u64, skin: &[u64], gash: &cut::Cut, serial: u32) -> u32 {
+    if target.is_null() || !ENABLED.load(Ordering::Acquire) || !is_a(target.instance, "NPCPuppet") {
+        return 0;
+    }
+    let mut segment = Segment { volume: cut::Volume::default(), bone, swept: true, rays: [[0.0; 3]; 4], serial, mark: blob::Mark::Gash, visible_chunks: u64::MAX, shell_depth: 0.0, skin_region: [false; 256] };
+    if !cut::make_volume(gash, &mut segment.volume) {
+        return 0;
+    }
+    queue_segment(target, segment, skin)
+}
+/// The stroke queued to every skinned mesh of the person that has its bone, on the skin that hangs from `skin`.
+fn queue_segment(target: &Handle, mut segment: Segment, skin: &[u64]) -> u32 {
+    let bone = segment.bone;
     let mut candidates = Vec::new();
     let mut slots: *const c_void = core::ptr::null();
     for comp in components(target.instance) {
@@ -549,7 +566,7 @@ pub(crate) fn queue_surface_mark(target: &Handle, bone: u64, from: &V4, to: &V4,
             // SAFETY: the binding's fields.
             if !skinning.is_null() && unsafe { at::<bool>(skinning, BINDING_ENABLED) } {
                 let source = unsafe { at::<u64>(skinning, BINDING_NAME) };
-                let region = regions.entry(source).or_insert_with(|| skin_region(target.instance, source, slots, bone));
+                let region = regions.entry(source).or_insert_with(|| skin.iter().flat_map(|b| skin_region(target.instance, source, slots, *b)).collect());
                 let mesh = instance_at(comp, SKIN_MESH_HANDLE);
                 // SAFETY: the mesh's palette.
                 for (i, n) in unsafe { arr::<u64>(mesh, MESH_BONE_NAMES) }.as_slice().iter().enumerate().take(256) {
