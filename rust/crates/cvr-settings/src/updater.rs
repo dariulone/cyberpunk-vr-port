@@ -25,7 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, TerminateProcess, CREATE_NEW_CONSOLE, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentProcess, GetCurrentProcessId, TerminateProcess, CREATE_NEW_CONSOLE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -440,8 +440,26 @@ fn download_and_run(tag: &str, url: &str, size: u64) -> Result<(), String> {
         log!("[update] {tag}: test run -- {got} bytes in {}, {} written, nothing started\n", zip.display(), script.display());
         return Err(format!("Test run: {tag} downloaded ({:.1} MB) and checked; not installed.", got as f64 / 1048576.0));
     }
-    let cmd = std::env::var("SystemRoot").map(|r| format!("{r}\\System32\\cmd.exe")).unwrap_or_else(|_| "cmd.exe".into());
-    let line = format!("\"{cmd}\" /c \"\"{}\" \"{}\" \"{tag}\"\"", script.display(), root.display());
+    // phase 2 runs as the batch (the default) or, when vrport-launcher.ini asks for it and the release
+    // ships the binary, as cvr-updater.exe
+    let helper = root.join("cyberpunkvrport").join("cvr-updater.exe");
+    let want_helper = crate::launcher::UPDATER_EXE.load(Ordering::Relaxed) != 0;
+    let line = if want_helper && helper.exists() {
+        format!(
+            "\"{}\" --parent {} --game \"{}\" --zip \"{}\" --tag \"{tag}\"",
+            helper.display(),
+            // SAFETY: GetCurrentProcessId has no preconditions; the pid is only passed to our helper to wait on.
+            unsafe { GetCurrentProcessId() },
+            root.display(),
+            zip.display()
+        )
+    } else {
+        if want_helper {
+            log!("[update] {tag}: updater_exe is set but {} is missing, using the batch\n", helper.display());
+        }
+        let cmd = std::env::var("SystemRoot").map(|r| format!("{r}\\System32\\cmd.exe")).unwrap_or_else(|_| "cmd.exe".into());
+        format!("\"{cmd}\" /c \"\"{}\" \"{}\" \"{tag}\"\"", script.display(), root.display())
+    };
     log!("[update] {tag}: downloaded {got} bytes to {}; starting {line}\n", zip.display());
     let mut line_w = wide(&line);
     // SAFETY: CreateProcessW with a writable command line and zeroed start-up structures.

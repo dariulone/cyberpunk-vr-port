@@ -219,6 +219,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cvr-updater"
+version = "0.3.3"
+dependencies = [
+ "windows-sys",
+ "zip",
+]
+
+[[package]]
 name = "cvr-xr"
 version = "0.3.3"
 dependencies = [
