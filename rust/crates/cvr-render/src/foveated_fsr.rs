@@ -933,8 +933,8 @@ unsafe fn run_units_batched(
 ) -> bool {
     let mut active: Vec<PreparedUnit> = Vec::with_capacity(units.len());
     for (index, physical, src) in units {
-        let axis = foveated::eye_axis(physical);
-        let wanted = foveated::center_region(settings, src.render_w, src.render_h, src.output_w, src.output_h, axis);
+        let (axis, placed) = foveated::placed_centre(physical, settings);
+        let wanted = foveated::center_region(placed, src.render_w, src.render_h, src.output_w, src.output_h, axis);
         let Some(eye_ref) = eye_state(s, api, list, &src, flags, index, wide, mode, settings, wanted) else {
             log("[foveated-fsr] the unit's state could not be made; turned off until the engine recreates its context\n");
             s.broken = true;
@@ -1328,7 +1328,8 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
             s.fallback += 1;
             return false;
         }
-        let wanted = foveated::center_region(settings, src.render_w, src.render_h, src.output_w, src.output_h, foveated::eye_axis(*physical));
+        let (axis, placed) = foveated::placed_centre(*physical, settings);
+        let wanted = foveated::center_region(placed, src.render_w, src.render_h, src.output_w, src.output_h, axis);
         let Some(r) = eye_state(&mut s, api, list, src, flags, *index, wide, m, settings, wanted) else {
             log("[foveated-fsr] the unit's state could not be made; turned off until the engine recreates its context\n");
             s.broken = true;

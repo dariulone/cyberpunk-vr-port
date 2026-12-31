@@ -360,6 +360,26 @@ pub fn center_region(settings: Settings, render_w: u32, render_h: u32, output_w:
     }
 }
 
+/// The centre of physical eye `eye` for `center_region`, with the settings to place it with. When eye tracking drives
+/// the region, the centre is the gaze UV (already carrying the offset, so the placed settings carry none); otherwise
+/// the lens axis and the user offset, as before.
+pub fn placed_centre(eye: usize, settings: Settings) -> ([f32; 2], Settings) {
+    let s = normalize(settings);
+    let idx = eye.min(1);
+    let base = [eye_axis(0), eye_axis(1)];
+    let resolved = crate::eye_gaze::resolve_eye_centers(
+        base,
+        s.width_percent,
+        s.height_percent,
+        s.offset_x_percent,
+        s.offset_y_percent,
+    );
+    match resolved[idx] {
+        Some(uv) => (uv, Settings { offset_x_percent: 0.0, offset_y_percent: 0.0, ..s }),
+        None => (base[idx], s),
+    }
+}
+
 /// Computes `(moved, center_reset, saccade_reset, crop_shift)` between two same-sized central crops.
 ///
 /// Small and medium moves shift central motion vectors by `(next.source_x - prev.source_x, next.source_y - prev.source_y)`
