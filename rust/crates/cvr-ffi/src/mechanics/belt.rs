@@ -249,6 +249,10 @@ pub(super) fn left_handed() -> bool {
 /// The belt's config: init.lua's CFG with belt.cfg merged over it as loadCfg merges it.
 pub(super) struct Cfg(J);
 impl Cfg {
+    /// Values of one's own, for the flight of something other than a grenade.
+    pub(super) fn of(values: J) -> Cfg {
+        Cfg(values)
+    }
     pub(super) fn v(&self, k: &str) -> &J {
         self.0.get(k).unwrap_or(&J::Null)
     }

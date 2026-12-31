@@ -975,7 +975,7 @@ fn grenade_throw(s: &mut Belt, pl: &Handle, side: usize) -> bool {
             }
             let q = q.map(f4).unwrap_or([0.0, 0.0, 0.0, 1.0]);
             let cfg = &s.cfg;
-            flew = s.grab.flights.launch(cfg, &path, s.grab.arm_slot.clone(), f3(p), q, [w[0] * speed + cv[0], w[1] * speed + cv[1], w[2] * speed + cv[2]]);
+            flew = s.grab.flights.launch(cfg, &path, 0, s.grab.arm_slot.clone(), f3(p), q, [w[0] * speed + cv[0], w[1] * speed + cv[1], w[2] * speed + cv[2]]);
         }
     }
     if !flew {

@@ -10,6 +10,9 @@
 //!   `ERenderingPlane.RPl_Weapon`, 19-bone game-extracted finger pose from `pma_consumables.anims`).
 //!   Held while Left Grip is held; bring to mouth/face and press Left Trigger (`shared[154]`) to
 //!   heal directly without playing the vanilla FPP arm animation. Releasing Left Grip stows it.
+//! - **Toss**: letting go of an inhaler or syringe with the hand moving tosses it (`vr_healing_toss.rs`); the grip
+//!   of either hand near it, in the air or where it lies, takes it back into that hand. Let go at the off hand's
+//!   shoulder it is always stowed.
 //! - **Syringe / Injector (Bounce Back / `Con_Injector`)**: pressing Left Grip behind the left
 //!   shoulder takes the equipped syringe into the left hand (`RPl_Weapon` + 19-bone grip pose).
 //!   Press Left Trigger (`shared[154]`) to prime/activate (thumb-down pose, latched until jab or
@@ -127,6 +130,14 @@ const INJECTOR_ITEM: ItemPlace = ItemPlace {
     pos: [0.068546, -0.028195, -0.023506],
     rot: [-0.199880, -0.634371, 0.504322, -0.550709],
 };
+
+fn item_place(kind: HealKind) -> ItemPlace {
+    if kind == HealKind::Inhaler {
+        INHALER_ITEM
+    } else {
+        INJECTOR_ITEM
+    }
+}
 
 const INJECTOR_GRIP: [(&str, Q); 16] = [
     ("LeftHandIndex1", [-0.090351, 0.004373, -0.283169, 0.954795]),
@@ -372,19 +383,26 @@ struct State {
     time: f64,
     phase: Phase,
     kind: HealKind,
-    /// The healing hand (0 left, 1 right): the off hand, chosen while idle and kept while holding.
+    /// The healing hand (0 left, 1 right), chosen while idle and kept while holding: the off hand, or the other one
+    /// where it grabs a tossed item.
     side: usize,
+    /// The off hand the controls had last.
+    off: usize,
     slot_name: Option<&'static str>,
     slot_tdb: Option<&'static str>,
     present: bool,
     waited: f64,
-    grip: bool,
+    /// Both hands' grips.
+    grips: [bool; 2],
     trigger: bool,
     primed: bool,
     /// Syringe anti-self-jab: if armed while already touching the body, require pulling clear first.
     need_clear: bool,
     /// Hysteresis flag for subtle shoulder-zone entry haptic.
     in_shoulder: bool,
+    /// The tossed item, and whether the healing hand is near enough to grab it.
+    toss: super::vr_healing_toss::Toss,
+    near_tossed: bool,
     /// Last finger pose applied: (kind, pressed).
     pose_applied: Option<(HealKind, bool)>,
     /// Active trigger-block writer ("SetVRLeftTriggerBlock" or "SetVRTriggerMode").
@@ -406,15 +424,18 @@ impl Default for State {
             phase: Phase::Idle,
             kind: HealKind::None,
             side: 0,
+            off: 0,
             slot_name: None,
             slot_tdb: None,
             present: false,
             waited: 0.0,
-            grip: false,
+            grips: [false; 2],
             trigger: false,
             primed: false,
             need_clear: false,
             in_shoulder: false,
+            toss: Default::default(),
+            near_tossed: false,
             pose_applied: None,
             trigger_writer: None,
             fail_knock_at: None,
@@ -739,6 +760,10 @@ fn hand_free(pl: &Handle, side: usize) -> bool {
     if super::blade_protocol::blade_blocks_heal(side) {
         return false;
     }
+    !weapon_in_hand(pl, side)
+}
+
+fn weapon_in_hand(pl: &Handle, side: usize) -> bool {
     let ts = super::game_system("GetTransactionSystem");
     if !ts.is_null() {
         // The hand's own weapon slot: left-handed mode puts a lone weapon in the game's left hand (left_handed.rs),
@@ -747,11 +772,22 @@ fn hand_free(pl: &Handle, side: usize) -> bool {
         // SAFETY: TransactionSystem.GetItemInSlot(object, TweakDBID).
         if let Some(item) = unsafe { call_handle(ts.instance, "GetItemInSlot", &[Value::Handle(pl), Value::U64(wl)]) } {
             if !item.is_null() && !is_bare_hand_item(&item) {
-                return false;
+                return true;
             }
         }
     }
-    true
+    false
+}
+
+/// The hand that may grab now: the off hand, or the other one when it is `near` the tossed item, unless the off hand
+/// is there too or grabs elsewhere. With both there it is the one whose grip is `pressed`.
+fn grabbing_hand(off: usize, near: [bool; 2], pressed: [bool; 2]) -> usize {
+    let main = 1 - off;
+    if near[main] && !pressed[off] && (pressed[main] || !near[off]) {
+        main
+    } else {
+        off
+    }
 }
 
 /// Mirror the game's heal-refusal checks: returns `Some(reason)` if a heal would be refused right now.
@@ -983,6 +1019,27 @@ fn place_held_item(pl: &Handle, obj: &Handle, slot_name: &str, place: ItemPlace,
     let _ = unsafe { method::<()>(root.instance, "SetLocalTransform", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]) };
 }
 
+/// The held item let go of with the hand moving: a copy of it flies off, the item itself is back in the inventory.
+/// False (and nothing done) when it is not a toss.
+fn toss(s: &mut State, pl: &Handle, hf: Option<&HeadFrame>) -> bool {
+    let at_shoulder = hf
+        .filter(|_| s.side == s.off)
+        .zip(palm_model(s.side))
+        .is_some_and(|(frame, palm)| frame.in_shoulder_zone(palm, SHOULDER_RADIUS, s.side).0);
+    let (Some(v), Some(slot_tdb), false) = (s.toss.velocity(), s.slot_tdb, at_shoulder) else { return false };
+    let obj = rt::obj(&super::game_system("GetTransactionSystem"), "GetItemInSlot", &[A::H(pl), A::Name(tdb(slot_tdb))]);
+    let Some(slot) = slot_world_transform(pl, HOLD_SLOTS[s.side.min(1)][0].0).filter(|_| !obj.is_null()) else { return false };
+    let look = super::belt::m::<u64>(&obj, "GetCurrentAppearanceName", &[]).unwrap_or(0);
+    let item = id16(&obj, "GetItemID", &[]).tdbid();
+    let kind = s.kind;
+    let place = item_place(kind).for_hand(s.side);
+    stow(s, Some(pl), "tossed");
+    s.near_tossed = true; // it leaves the hand: no tick for that
+    let flew = s.toss.launch(kind == HealKind::Inhaler, item, look, super::vr_healing_toss::in_world(slot, (place.pos, place.rot)), v);
+    log!("[VRHeal] tossed {} at {:.1} m/s, look {} (flew={flew})\n", kind.as_str(), len(v), CName(look).text());
+    true
+}
+
 fn stow(s: &mut State, pl: Option<&Handle>, why: &str) {
     if let Some(slot_tdb) = s.slot_tdb.take() {
         if let Some(pl) = pl {
@@ -1017,6 +1074,7 @@ pub(super) fn tick(dt: f32) {
 
     with_state(|s| {
         s.time += dt;
+        s.toss.tick(dt);
 
         // Play pending second knock of failure double-buzz.
         if let Some(at) = s.fail_knock_at {
@@ -1037,26 +1095,40 @@ pub(super) fn tick(dt: f32) {
                 stow(s, Some(&pl), "interrupted");
             }
             s.in_shoulder = false;
-            s.grip = false;
+            s.grips = [false; 2];
             s.trigger = false;
             return;
         }
 
-        // The healing hand is the off hand: chosen while idle, kept while holding; a held item goes back if the
-        // left-handed controls are switched meanwhile. A new hand starts from its own grip and trigger (no false edge).
+        // A held item goes back if the left-handed controls are switched meanwhile.
         let off = off_hand();
-        if s.phase == Phase::Holding && s.side != off {
+        if s.phase == Phase::Holding && s.off != off {
             stow(s, Some(&pl), "handedness changed");
         }
-        if s.phase == Phase::Idle && s.side != off {
-            s.side = off;
-            s.grip = shared(GRIP_SLOT[off]) > 0.5;
-            s.trigger = f64::from(shared(TRIGGER_SLOT[off])) >= TRIGGER_ON;
-            s.in_shoulder = false;
+        s.off = off;
+
+        let grips = GRIP_SLOT.map(|slot| shared(slot) > 0.5);
+        let was = core::mem::replace(&mut s.grips, grips);
+        // The healing hand is chosen while idle, kept while holding. A new hand starts from its own trigger (no false
+        // edge). Near a tossed item a hand doesn't start to climb.
+        if s.phase == Phase::Idle {
+            let near = [0, 1].map(|h| palm_world(h).and_then(|p| s.toss.within_reach(p)).is_some());
+            for h in 0..2 {
+                if near[h] && !grips[h] {
+                    super::shard_hold::no_climb(h + 1);
+                }
+            }
+            let side = grabbing_hand(off, near, [0, 1].map(|h| grips[h] && !was[h]));
+            if s.side != side {
+                s.side = side;
+                s.trigger = f64::from(shared(TRIGGER_SLOT[side])) >= TRIGGER_ON;
+                s.in_shoulder = false;
+                s.near_tossed = false;
+            }
         }
 
-        // Edge-detect the off hand's grip & trigger (with trigger hysteresis).
-        let grip = shared(GRIP_SLOT[s.side]) > 0.5;
+        // Edge-detect the healing hand's grip & trigger (with trigger hysteresis).
+        let grip = grips[s.side];
         let trig_val = f64::from(shared(TRIGGER_SLOT[s.side]));
         let trig = if trig_val >= TRIGGER_ON {
             true
@@ -1065,10 +1137,9 @@ pub(super) fn tick(dt: f32) {
         } else {
             s.trigger
         };
-        let grip_down = grip && !s.grip;
-        let grip_up = !grip && s.grip;
+        let grip_down = grip && !was[s.side];
+        let grip_up = !grip && was[s.side];
         let trig_down = trig && !s.trigger;
-        s.grip = grip;
         s.trigger = trig;
 
         let hf = head_frame();
@@ -1076,7 +1147,7 @@ pub(super) fn tick(dt: f32) {
 
         // Update shoulder-zone hover feedback while idle.
         let mut inside_shoulder = false;
-        if s.phase == Phase::Idle {
+        if s.phase == Phase::Idle && s.side == s.off {
             if let (Some(frame), Some(palm)) = (hf.as_ref(), palm_m) {
                 let rad = if s.in_shoulder { SHOULDER_RADIUS + SHOULDER_EXIT_HYST } else { SHOULDER_RADIUS };
                 let (in_z, _dist) = frame.in_shoulder_zone(palm, rad, s.side);
@@ -1096,12 +1167,23 @@ pub(super) fn tick(dt: f32) {
             s.in_shoulder = false;
         }
 
-        // ---- IDLE: grab behind the off hand's shoulder on its grip press
-        if s.phase == Phase::Idle && grip_down && inside_shoulder {
+        // A tossed item within the free hand's reach: a tick on getting there.
+        let tossed = (s.phase == Phase::Idle).then(|| palm_world(s.side).and_then(|p| s.toss.within_reach(p))).flatten();
+        if tossed.is_some() && !s.near_tossed && !grip && hand_free(&pl, s.side) {
+            haptic(HAPTIC_TOUCH, s.side);
+        }
+        s.near_tossed = tossed.is_some();
+
+        // ---- IDLE: grab behind the off hand's shoulder, or the tossed item, on its grip press
+        if s.phase == Phase::Idle && grip_down && (inside_shoulder || tossed.is_some()) {
             if !hand_free(&pl, s.side) {
                 return;
             }
             let Some((item, kind)) = active_consumable(&pl) else { return };
+            // Away from the shoulder only what was tossed, while it is still the equipped item.
+            if !inside_shoulder && tossed != Some(item.tdbid()) {
+                return;
+            }
             match kind {
                 HealKind::BloodPump => {
                     if s.time >= s.pump_cooldown_until {
@@ -1119,6 +1201,7 @@ pub(super) fn tick(dt: f32) {
                         s.waited = 0.0;
                         s.primed = false;
                         s.need_clear = false;
+                        s.toss.taken();
                         HOLDING.store(s.side as i32, Ordering::Release);
                         claim_hand(s.side, true);
                         set_trigger_block(s, true);
@@ -1140,7 +1223,18 @@ pub(super) fn tick(dt: f32) {
         }
 
         if grip_up {
-            stow(s, Some(&pl), "grip released");
+            if !(s.present && toss(s, &pl, hf.as_ref())) {
+                stow(s, Some(&pl), "grip released");
+            }
+            return;
+        }
+        if let Some(palm) = palm_world(s.side) {
+            s.toss.record(s.time, palm);
+        }
+
+        // The game drew a weapon into the main hand (the wheel, a button): the item goes back.
+        if s.side != s.off && s.slot_name == Some(HOLD_SLOTS[s.side.min(1)][0].0) && weapon_in_hand(&pl, s.side) {
+            stow(s, Some(&pl), "weapon drawn");
             return;
         }
 
@@ -1174,8 +1268,7 @@ pub(super) fn tick(dt: f32) {
                 s.present = true;
                 log!("[VRHeal] {} appeared in {slot_name} after {:.2}s\n", s.kind.as_str(), s.waited);
             }
-            let place = if s.kind == HealKind::Inhaler { INHALER_ITEM } else { INJECTOR_ITEM };
-            place_held_item(&pl, &obj, slot_name, place.for_hand(s.side), s.side);
+            place_held_item(&pl, &obj, slot_name, item_place(s.kind).for_hand(s.side), s.side);
         }
 
         match s.kind {
@@ -1252,11 +1345,13 @@ pub(super) fn detach() {
         s.slot_tdb = None;
         s.present = false;
         s.waited = 0.0;
-        s.grip = false;
+        s.grips = [false; 2];
         s.trigger = false;
         s.primed = false;
         s.need_clear = false;
         s.in_shoulder = false;
+        s.toss = Default::default();
+        s.near_tossed = false;
         s.fail_knock_at = None;
         HOLDING.store(-1, Ordering::Release);
         release_finger_pose(s);
@@ -1387,6 +1482,22 @@ pub(super) fn dev(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_hand_grabs_a_tossed_item() {
+        for off in 0..2 {
+            let main = 1 - off;
+            let hands = |m: bool, o: bool| if off == 0 { [o, m] } else { [m, o] };
+            // nothing tossed: always the off hand
+            assert_eq!(grabbing_hand(off, [false; 2], hands(true, false)), off);
+            // only the main hand there; the off hand still grabs at the shoulder
+            assert_eq!(grabbing_hand(off, hands(true, false), hands(false, false)), main);
+            assert_eq!(grabbing_hand(off, hands(true, false), hands(false, true)), off);
+            // both there: the one that grips
+            assert_eq!(grabbing_hand(off, [true; 2], hands(true, false)), main);
+            assert_eq!(grabbing_hand(off, [true; 2], hands(false, true)), off);
+        }
+    }
 
     fn level_head_frame() -> HeadFrame {
         // Player facing +Y, right +X, up +Z, eyes at (0, 0, 1.65), level pitch (0 rad).
