@@ -258,6 +258,7 @@ mod smoke;
 mod story_attention;
 mod view;
 mod vr_healing;
+mod vr_healing_toss;
 mod vr_overlay;
 mod vr_perks;
 mod vrcam_select;

@@ -165,7 +165,7 @@ fn body_call(b: &Handle, name: &str, values: &[Value]) {
 fn v4(v: V3, w: f32) -> [f32; 4] {
     [v[0] as f32, v[1] as f32, v[2] as f32, w]
 }
-fn throw_velocity(trail: &[(f64, V3, Q)]) -> (V3, V3) {
+pub(super) fn throw_velocity(trail: &[(f64, V3, Q)]) -> (V3, V3) {
     let Some(last) = trail.last() else { return ([0.0; 3], [0.0; 3]) };
     let mut first = last;
     for n in (0..trail.len().saturating_sub(1)).rev() {

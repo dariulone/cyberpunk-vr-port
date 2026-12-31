@@ -2,6 +2,7 @@
 //! (the grenade's gravity, drag, spin) with a swept ray against the world (soft materials passed through, the player's
 //! floor as a fallback), bounces until it rests, then the fuse; the prop entity is spawned at the hand and placed every
 //! step (VREntitySetWorldTransform). Detonation is reported back to the grenade module, which sets off the real one.
+//! A tossed healing item (vr_healing_toss.rs) flies the same way: `flight_lies_flat` rests it on its side.
 use super::belt::{q4, v4, Cfg, WorldTransform, V3};
 use crate::script_call::Value;
 use red4ext_abi::cname::CName;
@@ -14,6 +15,8 @@ pub(super) struct Flight {
     slot: Option<String>,
     t: f64,
     rest: Option<f64>,
+    /// Lying: the turn it settles to.
+    lay: Option<[f64; 4]>,
     p: V3,
     v: V3,
     q: [f64; 4],
@@ -35,6 +38,24 @@ fn is_soft(mat: &str) -> bool {
     let m = mat.to_lowercase();
     !m.is_empty() && SOFT.iter().any(|s| m.contains(s))
 }
+/// `q` turned the shortest way that puts its local X axis, the item's thinnest, along the surface's normal `n`.
+fn laid(q: [f64; 4], n: V3) -> [f64; 4] {
+    let mut x = super::belt::qrot(q, [1.0, 0.0, 0.0]);
+    if x[0] * n[0] + x[1] * n[1] + x[2] * n[2] < 0.0 {
+        x = x.map(|c| -c);
+    }
+    let r = [
+        x[1] * n[2] - x[2] * n[1],
+        x[2] * n[0] - x[0] * n[2],
+        x[0] * n[1] - x[1] * n[0],
+        1.0 + x[0] * n[0] + x[1] * n[1] + x[2] * n[2],
+    ];
+    unit(super::belt::qmul(r, q))
+}
+fn unit(q: [f64; 4]) -> [f64; 4] {
+    let l = q.iter().map(|c| c * c).sum::<f64>().sqrt();
+    q.map(|c| c / l)
+}
 #[repr(C, align(16))]
 struct TraceResult([f32; 24]);
 impl Flights {
@@ -43,6 +64,14 @@ impl Flights {
     }
     pub(super) fn flying(&self) -> bool {
         !self.live.is_empty()
+    }
+    /// Where the last one launched is.
+    pub(super) fn last_at(&self) -> Option<V3> {
+        self.live.last().map(|f| f.p)
+    }
+    /// Every one of them despawned.
+    pub(super) fn clear(&mut self) {
+        self.live.drain(..).for_each(despawn);
     }
     pub(super) fn slots_in_use(&self) -> Vec<String> {
         self.live.iter().filter_map(|f| f.slot.clone()).collect()
@@ -122,8 +151,10 @@ impl Flights {
         ));
         holds
     }
-    /// M.launch: the prop spawned at the hand with the release velocity and a spin across it.
-    pub(super) fn launch(&mut self, cfg: &Cfg, path: &str, slot: Option<String>, p: V3, q: [f64; 4], v: V3) -> bool {
+    /// M.launch: the prop, in an appearance (0 its default), spawned at the hand with the release velocity and a spin
+    /// across it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch(&mut self, cfg: &Cfg, path: &str, look: u64, slot: Option<String>, p: V3, q: [f64; 4], v: V3) -> bool {
         let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         let (mut ax, mut ay) = (-v[1], v[0]);
         let mut an = (ax * ax + ay * ay).sqrt();
@@ -131,12 +162,12 @@ impl Flights {
             (ax, ay, an) = (1.0, 0.0, 1.0);
         }
         let rate = cfg.f("grenade_flight_spin", 0.9) * sp;
-        let id = super::ent_spawn::spawn(path, p, q, 0);
+        let id = super::ent_spawn::spawn(path, p, q, look);
         let Some(id) = id else {
             super::belt_grenade::trace_line("flight: spawn failed");
             return false;
         };
-        self.live.push(Flight { slot, t: 0.0, rest: None, p, v, q, w: [ax / an * rate, ay / an * rate, 0.0], id: Some(id), ent: Handle::null() });
+        self.live.push(Flight { slot, t: 0.0, rest: None, lay: None, p, v, q, w: [ax / an * rate, ay / an * rate, 0.0], id: Some(id), ent: Handle::null() });
         true
     }
     fn step(&mut self, cfg: &Cfg, i: usize, h: f64) -> bool {
@@ -148,6 +179,11 @@ impl Flights {
                 if f.t >= fuse || f.t - rest >= cfg.f("grenade_fuse_after_hit_s", 1.2) {
                     return true;
                 }
+            }
+            if let Some(to) = f.lay {
+                let k = (h * 12.0).min(1.0);
+                let near = if (0..4).map(|n| f.q[n] * to[n]).sum::<f64>() < 0.0 { -k } else { k };
+                f.q = unit([0, 1, 2, 3].map(|n| f.q[n] * (1.0 - k) + to[n] * near));
             }
         }
         if self.live[i].rest.is_none() {
@@ -189,8 +225,12 @@ impl Flights {
                 f.p = [hp[0] + hn[0] * r, hp[1] + hn[1] * r, hp[2] + hn[2] * r];
                 f.v = [(f.v[0] - 2.0 * vn * hn[0]) * e, (f.v[1] - 2.0 * vn * hn[1]) * e, (f.v[2] - 2.0 * vn * hn[2]) * e];
                 f.w = f.w.map(|c| c * 0.5);
-                if (f.v[0] * f.v[0] + f.v[1] * f.v[1] + f.v[2] * f.v[2]).sqrt() < cfg.f("grenade_flight_rest_ms", 1.2) {
+                // one that stays lies on what holds it up: it falls on from a wall
+                let flat = cfg.b("flight_lies_flat");
+                let holds = !flat || hn[2] > 0.5;
+                if holds && (f.v[0] * f.v[0] + f.v[1] * f.v[1] + f.v[2] * f.v[2]).sqrt() < cfg.f("grenade_flight_rest_ms", 1.2) {
                     f.rest = Some(f.t);
+                    f.lay = flat.then(|| laid(f.q, hn));
                     (f.v, f.w) = ([0.0; 3], [0.0; 3]);
                 }
             } else {
@@ -247,7 +287,26 @@ fn despawn(mut f: Flight) {
         f.ent = f.id.and_then(|id| super::find_entity(id).ok()).unwrap_or_else(Handle::null);
     }
     if f.ent.is_null() {
+        // not in the world yet
+        f.id.map(crate::spawn_system::delete_spawned);
         return;
     }
     super::ent_spawn::despawn(&f.ent);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_item_is_laid_on_its_side() {
+        let n = [0.0, 0.0, 1.0];
+        for q in [[0.0, 0.0, 0.0, 1.0], [0.5, 0.5, 0.5, 0.5], [0.1, -0.7, 0.3, 0.6]].map(unit) {
+            let x = crate::mechanics::belt::qrot(laid(q, n), [1.0, 0.0, 0.0]);
+            assert!(x[2].abs() > 0.999, "{q:?} -> {x:?}");
+        }
+        // already on its side: not turned
+        let q = unit([0.0, -1.0, 0.0, 1.0]);
+        let l = laid(q, n);
+        assert!((0..4).all(|k| (l[k] - q[k]).abs() < 1e-6));
+    }
 }
