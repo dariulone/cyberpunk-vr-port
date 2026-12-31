@@ -3325,7 +3325,6 @@ pub fn request_corpse_pin(
     result
 }
 
-/// Apply a radial linear impulse to the nearest dynamic ragdoll/prop body within `radius`.
 /// The blade of `side` moves the dead body `key`: `wound` the middle of its wound and `bone` the bone there (world),
 /// `trunk` when it is no limb, `wound_id` its own for every time a blade goes in. To be told again on every frame it lasts.
 pub fn request_tow(side: usize, key: u64, wound_id: u64, wound: [f32; 3], bone: [f32; 3], trunk: bool, tow: Tow) {
@@ -3335,6 +3334,7 @@ pub fn request_tow(side: usize, key: u64, wound_id: u64, wound: [f32; 3], bone: 
     }
 }
 
+/// Apply a radial linear impulse to the nearest dynamic ragdoll/prop body within `radius`.
 pub fn request_impulse(world_point: [f32; 3], impulse: [f32; 3], radius: f32) -> bool {
     if !available() {
         return false;

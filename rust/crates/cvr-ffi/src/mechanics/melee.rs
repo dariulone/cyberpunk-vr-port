@@ -1194,9 +1194,9 @@ fn deal_damages(call: &mut Call) {
     if hit.is_null() || rt::field(&hit, "projectionPipeline").is_some_and(|v| v.bool()) {
         return;
     }
+    super::blade::pierce_strike::scale_damage(&hit);
     // Blade Protocol 1.5.1 thermal friction bonus damage & Burning ignition (applied BEFORE the execution
     // HP floor clamp below and strictly skipped on active VR finisher execution targets).
-    super::blade::pierce_strike::scale_damage(&hit);
     super::blade_protocol::effects::apply_friction_heat_damage(&hit);
     super::blade_protocol::combat_guards::apply_lodged_health_floor(&hit);
     let target = rt::field(&hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);

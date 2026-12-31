@@ -2,6 +2,7 @@
 //! the blade swept from its last pose to this one, against the limbs as capsules between their live bones.
 
 use super::{closest_segments_st, dot3, len3, norm3, sub3, v3_add, v3_mul};
+use red4ext_abi::handle::WeakHandle;
 use std::collections::HashMap;
 
 pub type V3 = [f32; 3];
@@ -196,25 +197,26 @@ pub fn longest_step(dt: f32) -> f32 {
 /// Times the game may refuse a limb before it is left alone: the killing blow had taken it already.
 const TRIES: u8 = 3;
 
-#[derive(Default)]
 struct Severed {
+    body: WeakHandle,
     mask: u32,
     refused: [u8; 5],
-    at: f64,
 }
 
-/// The limbs already cut from each corpse.
+/// The limbs already cut from each corpse, for as long as the game keeps that corpse: its bones go on answering where a
+/// limb was, so one forgotten sooner would be struck, and bleed, in the empty air.
 #[derive(Default)]
 pub struct SeveredLimbs(HashMap<u64, Severed>);
 impl SeveredLimbs {
-    pub fn mask(&mut self, eid: u64, now: f64) -> u32 {
-        self.0.retain(|_, s| now - s.at < 60.0);
+    pub fn mask(&self, eid: u64) -> u32 {
         self.0.get(&eid).map_or(0, |s| s.mask)
     }
-    pub fn cut(&mut self, eid: u64, part: usize, now: f64) {
-        let s = self.0.entry(eid).or_default();
-        s.mask |= 1 << part;
-        s.at = now;
+    pub fn cut(&mut self, eid: u64, body: WeakHandle, part: usize) {
+        self.0.entry(eid).or_insert(Severed { body, mask: 0, refused: [0; 5] }).mask |= 1 << part;
+    }
+    /// Forgets the corpses that are no longer `there`.
+    pub fn forget_gone(&mut self, there: impl Fn(u64, &WeakHandle) -> bool) {
+        self.0.retain(|eid, s| there(*eid, &s.body));
     }
     /// The game did not take the limb off: it can be cut again, `TRIES` times in all.
     pub fn refused(&mut self, eid: u64, part: usize) {
@@ -404,10 +406,23 @@ mod tests {
     #[test]
     fn a_cut_the_game_refused_can_be_tried_again() {
         let mut limbs = SeveredLimbs::default();
-        limbs.cut(7, 0, 1.0);
-        limbs.cut(7, 2, 1.0);
+        limbs.cut(7, WeakHandle::null(), 0);
+        limbs.cut(7, WeakHandle::null(), 2);
         limbs.refused(7, 0);
-        assert_eq!(limbs.mask(7, 1.2), 1 << 2);
+        assert_eq!(limbs.mask(7), 1 << 2);
+    }
+
+    #[test]
+    fn a_cut_limb_is_remembered_as_long_as_its_corpse_is_there() {
+        let mut limbs = SeveredLimbs::default();
+        limbs.cut(7, WeakHandle::null(), 2);
+        limbs.cut(8, WeakHandle::null(), 0);
+        limbs.forget_gone(|_, _| true);
+        assert_eq!((limbs.mask(7), limbs.mask(8)), (1 << 2, 1 << 0));
+        let shin = across(-0.8, -0.05, -0.675, 0.12);
+        assert!(touch_body(&lying(), None, shin, limbs.mask(7), JUMP, 0.0).is_none(), "nothing is left there to strike");
+        limbs.forget_gone(|eid, _| eid != 7);
+        assert_eq!((limbs.mask(7), limbs.mask(8)), (0, 1 << 0), "only the corpse that went away");
     }
 
     #[test]
@@ -415,11 +430,11 @@ mod tests {
         // A head the killing blow already took: its bones still answer, and the game never cuts it again.
         let mut limbs = SeveredLimbs::default();
         for i in 0..3 {
-            assert_eq!(limbs.mask(7, f64::from(i)), 0, "try {i}");
-            limbs.cut(7, 4, f64::from(i));
+            assert_eq!(limbs.mask(7), 0, "try {i}");
+            limbs.cut(7, WeakHandle::null(), 4);
             limbs.refused(7, 4);
         }
-        assert_eq!(limbs.mask(7, 3.0), 1 << 4);
+        assert_eq!(limbs.mask(7), 1 << 4);
     }
 
     #[test]

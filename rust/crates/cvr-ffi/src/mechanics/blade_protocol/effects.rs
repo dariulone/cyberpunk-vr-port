@@ -595,7 +595,6 @@ struct BloodTrail {
     side: usize,
 }
 
-/// Per-frame context passed from `blade_protocol/mod.rs` to `EffectsState::tick` (`init.lua:4967-4990`).
 /// A weapon's way against the dead between two frames.
 #[derive(Clone, Copy)]
 pub struct Swing {
@@ -615,6 +614,7 @@ impl Swing {
     }
 }
 
+/// Per-frame context passed from `blade_protocol/mod.rs` to `EffectsState::tick` (`init.lua:4967-4990`).
 pub struct BloodTickCtx<'a> {
     pub raw_hands: [Option<[f32; 3]>; 2],
     pub prev_raw_hands: [Option<[f32; 3]>; 2],
@@ -3302,7 +3302,7 @@ impl EffectsState {
         rt::static_call("DismembermentComponent", "RequestDismemberment", &[A::H(npc), A::N(part), A::N(wound_type), A::P(at.as_ptr().cast()), A::B(gone)]);
         if step == 3 {
             // Nothing is left to strike there.
-            self.corpse_severed.cut(eid, 4, now);
+            self.corpse_severed.cut(eid, WeakHandle::from_handle(npc), 4);
         }
         play_sound(player, "w_melee_gore_blood_squish");
         cvr_host::log!("[bp] a corpse's {} broken by {:?}: {wound}\n", if part == HEAD { "head" } else { "trunk" }, s.arm);
@@ -3375,14 +3375,15 @@ impl EffectsState {
         let Swing { side, blade, old, vel: swing, .. } = *s;
         let longest = longest_step(s.dt);
         self.corpses.retain(|c| now - c.2 < CORPSE_MEMORY && !c.1.lock().is_null());
-        let severed = &mut self.corpse_severed;
+        self.corpse_severed.forget_gone(|_, body| !body.lock().is_null());
+        let severed = &self.corpse_severed;
         let met: Vec<(u64, Handle, Skeleton, u32, Touch)> = self
             .corpses
             .iter()
             .filter_map(|(eid, body, _)| {
                 let npc = body.lock();
                 let skel = corpse_skeleton(&npc, blade)?;
-                let gone = severed.mask(*eid, now);
+                let gone = severed.mask(*eid);
                 let touch = touch_body(&skel, old, blade, gone, longest, s.arm.girth())?;
                 Some((*eid, npc, skel, gone, touch))
             })
@@ -3420,7 +3421,7 @@ impl EffectsState {
             return false;
         }
         let baseline = dismembered_count(&dcomp);
-        self.corpse_severed.cut(eid, cut.part, now);
+        self.corpse_severed.cut(eid, WeakHandle::from_handle(npc), cut.part);
         self.recent_severs.retain(|_, &mut t| now - t < 14.0);
         self.recent_severs.insert(eid, now);
 
