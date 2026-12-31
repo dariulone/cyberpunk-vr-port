@@ -1,0 +1,19 @@
+[package]
+name = "cvr-updater"
+description = "Phase 2 of the launcher's self-update: the process that outlives the game (see cvr-settings/src/updater.rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cvr-updater"
+path = "src/main.rs"
+
+[dependencies]
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

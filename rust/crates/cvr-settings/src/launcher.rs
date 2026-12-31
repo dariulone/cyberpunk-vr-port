@@ -32,6 +32,9 @@ pub struct Launcher {
     pub menu_call: i32,
     /// 1: the launcher asks GitHub for a newer release when it opens (crate::updater).
     pub check_updates: i32,
+    /// 1: the update's phase 2 (after the game closes) runs as cvr-updater.exe instead of autoupdate.bat.
+    /// Off by default; when the binary is not in the release the batch is used anyway (see crate::updater::install).
+    pub updater_exe: i32,
     /// The windowed outputs' window (desktop_window.rs): its restored rectangle (x, y, width, height; zero until
     /// first placed), maximised, borderless fullscreen.
     pub desktop_rect: [i32; 4],
@@ -53,6 +56,7 @@ pub const DEFAULTS: Launcher = Launcher {
     weapon_plane: -1,
     menu_call: MENU_CALL_AUTO,
     check_updates: 1,
+    updater_exe: 0,
     desktop_rect: [0; 4],
     desktop_maximized: 0,
     desktop_fullscreen: 0,
@@ -68,6 +72,8 @@ pub static CUSTOM_RES: AtomicI32 = AtomicI32::new(0);
 pub static MENU_CALL: AtomicI32 = AtomicI32::new(MENU_CALL_AUTO);
 /// The launcher's "Check for updates" switch.
 pub static CHECK_UPDATES: AtomicI32 = AtomicI32::new(1);
+/// The "updater_exe" switch: phase 2 of the update as cvr-updater.exe instead of the batch.
+pub static UPDATER_EXE: AtomicI32 = AtomicI32::new(0);
 
 /// The VR menu's call: by the headset picked (Quest 3: its thumbrest, every other headset: the left stick held in),
 /// the thumbrest, the left stick held in, or the right grip held -- each with the right hand's swipe down.
@@ -143,6 +149,8 @@ pub unsafe fn parse_line(line: *const c_char, l: &mut Launcher) {
             l.menu_call = parse_menu_call(v);
         } else if crt::scan(line, c"check_updates = %d", &[crt::ptr(&mut v)]) == 1 {
             l.check_updates = (v != 0) as i32;
+        } else if crt::scan(line, c"updater_exe = %d", &[crt::ptr(&mut v)]) == 1 {
+            l.updater_exe = (v != 0) as i32;
         } else if crt::scan(line, c"desktop_window_rect = %d,%d,%d,%d", &[crt::ptr(&mut l.desktop_rect[0]), crt::ptr(&mut l.desktop_rect[1]), crt::ptr(&mut l.desktop_rect[2]), crt::ptr(&mut l.desktop_rect[3])]) == 4 {
         } else if crt::scan(line, c"desktop_maximized = %d", &[crt::ptr(&mut v)]) == 1 {
             l.desktop_maximized = (v != 0) as i32;
@@ -183,8 +191,10 @@ pub fn text(l: &Launcher) -> String {
     } else {
         String::new()
     };
+    // the exe updater only when asked for: the file keeps its old shape for everyone else
+    let exe = if l.updater_exe != 0 { format!("updater_exe={}\n", l.updater_exe) } else { String::new() };
     format!(
-        "width={}\nheight={}\nhmd_type={}\ncustom_res={}\ndebug={}\nshow_launcher={}\nvr_enabled={}\nmonitor_output={}\nmenu_call={}\ncheck_updates={}\n{plane}{desktop}launcher_delay_ms={}\n",
+        "width={}\nheight={}\nhmd_type={}\ncustom_res={}\ndebug={}\nshow_launcher={}\nvr_enabled={}\nmonitor_output={}\nmenu_call={}\ncheck_updates={}\n{plane}{desktop}{exe}launcher_delay_ms={}\n",
         l.width, l.height, l.hmd_type, l.custom_res, l.debug, l.show, l.vr_enabled, l.monitor_output, l.menu_call, l.check_updates, l.delay_ms
     )
 }
@@ -269,6 +279,7 @@ unsafe fn read(g: &Globals) -> Launcher {
             weapon_plane: PENDING_WEAPON_PLANE.load(Ordering::Relaxed),
             menu_call: MENU_CALL.load(Ordering::Relaxed),
             check_updates: CHECK_UPDATES.load(Ordering::Relaxed),
+            updater_exe: UPDATER_EXE.load(Ordering::Relaxed),
             desktop_rect: core::array::from_fn(|i| crate::desktop_window::RECT_SAVED[i].load(Ordering::Relaxed)),
             desktop_maximized: crate::desktop_window::MAXIMIZED.load(Ordering::Relaxed),
             desktop_fullscreen: crate::desktop_window::FULLSCREEN_SAVED.load(Ordering::Relaxed),
@@ -293,6 +304,7 @@ unsafe fn write(g: &Globals, l: &Launcher) {
     PENDING_WEAPON_PLANE.store(l.weapon_plane, Ordering::Relaxed);
     MENU_CALL.store(l.menu_call, Ordering::Relaxed);
     CHECK_UPDATES.store(l.check_updates, Ordering::Relaxed);
+    UPDATER_EXE.store(l.updater_exe, Ordering::Relaxed);
     for (slot, v) in crate::desktop_window::RECT_SAVED.iter().zip(l.desktop_rect) {
         slot.store(v, Ordering::Relaxed);
     }
